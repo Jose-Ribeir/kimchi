@@ -10,9 +10,12 @@ export {
 	assertReviewLensId,
 	DEFAULT_REVIEW_CONCURRENCY,
 	DEFAULT_REVIEW_PANEL,
+	isBuiltInReviewLensId,
 	isReviewLensId,
+	parseReviewFindingIdentity,
 	REVIEW_LENSES,
 	resolveReviewPanel,
+	withConfiguredReviewLenses,
 } from "./lenses.js"
 export { reviewAgentMetricPath, writeReviewAgentMetric } from "./output.js"
 export { runReviewPanel, wrapUpReviewPanel } from "./panel.js"
@@ -25,6 +28,7 @@ export type {
 	ReviewPanelModelOptions,
 	ReviewPanelPhase,
 	ReviewPanelProgress,
+	ReviewPanelRestoredProgress,
 	ReviewPanelResult,
 	RunReviewPanelOptions,
 	WrapUpReviewPanelOptions,

@@ -7,15 +7,24 @@ import { resetOrgPolicyForTests } from "../../org-policy.js"
 import { createCommandContext } from "../__mocks__/context.js"
 import { createExtensionApi } from "../__mocks__/extension-api.js"
 import { seedOrgPolicy } from "../__mocks__/org-policy.js"
+import { customReviewLensConfigFixture, customReviewLensFixture } from "../__mocks__/review-lenses.js"
 import { reviewSummaryFixture } from "../__mocks__/review-summary.js"
 import { clearPermissionModeEnv, setPermissionMode } from "../permissions/mode-controller.js"
 import { unregisterSessionPermissionFlagController } from "../permissions/mode-controller-registry.js"
 import { withPrintGate } from "../print-mode.js"
-import { type ReviewPanelResult, resolveReviewPanel, type WrapUpReviewPanelOptions } from "../review-panel/index.js"
+import type { CustomReviewLensConfigError, CustomReviewLensDefinition } from "../review-panel/custom-lenses.js"
+import {
+	type ReviewOrchestrationProgress,
+	type ReviewPanelResult,
+	type RunReviewPanelOptions,
+	resolveReviewPanel,
+	type WrapUpReviewPanelOptions,
+} from "../review-panel/index.js"
 import { coverageFor, createInitialPanelState, progressFor } from "../review-panel/state.js"
-import type { ResolvedReviewTarget } from "../review-targets/types.js"
+import { type ResolvedReviewTarget, ReviewTargetError } from "../review-targets/types.js"
 import { type ReviewCommandDependencies, runReviewCommand } from "./command.js"
 import type { ReviewManifest } from "./manifest.js"
+import type { ReviewProgressEvent } from "./progress-events.js"
 
 vi.mock("../../api/org-settings.js", () => ({ fetchOrgPolicy: vi.fn() }))
 
@@ -91,6 +100,9 @@ function dependencies(
 		})) as never,
 		resolvePanel: () => ({ lenses: [], slotCount: 1 }) as never,
 		runPanel: runPanel as never,
+		loadConfig: vi.fn(() => ({
+			review: customReviewLensConfigFixture(),
+		})) as unknown as ReviewCommandDependencies["loadConfig"],
 	}
 }
 
@@ -113,6 +125,108 @@ describe("local review print mode", () => {
 
 		expect(process.exitCode).toBe(1)
 		expect(error).toHaveBeenCalledWith(expect.stringContaining("Review error [review_lock_invalid]:"))
+		expect(deps.runPanel).not.toHaveBeenCalled()
+	})
+
+	it("loads named custom lenses through the local command config tier", async () => {
+		const invokingCwd = sandbox()
+		const reviewCheckout = sandbox()
+		const custom = customReviewLensFixture("local-lens", "Local Lens", "Check the local command path.")
+		const ctx = createCommandContext()
+		ctx.cwd = invokingCwd
+		ctx.hasUI = false
+		ctx.isProjectTrusted = vi.fn(() => false)
+		const { api } = createExtensionApi()
+		vi.spyOn(console, "log").mockImplementation(() => {})
+		vi.spyOn(console, "error").mockImplementation(() => {})
+		const deps = dependencies(reviewCheckout, join(reviewCheckout, "report.json"))
+		deps.resolvePanel = resolveReviewPanel
+		deps.loadConfig = vi.fn(() => ({
+			review: customReviewLensConfigFixture([custom]),
+		})) as unknown as ReviewCommandDependencies["loadConfig"]
+
+		await withPrintGate({ print: true }, () =>
+			runReviewCommand("working-tree --lens local-lens", ctx, api, { dependencies: deps }),
+		)
+
+		expect(deps.loadConfig).toHaveBeenCalledWith({ cwd: invokingCwd, includeProject: true })
+		expect(deps.resolveTarget).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ root: invokingCwd }))
+		expect(deps.runPanel).toHaveBeenCalledWith(
+			expect.objectContaining({
+				customLenses: [custom],
+				target: expect.objectContaining({
+					scope: expect.objectContaining({ checkoutPath: reviewCheckout }),
+				}),
+			}),
+		)
+	})
+
+	it("prints custom display names instead of IDs for unfinished reviewers", async () => {
+		const root = sandbox()
+		const ctx = createCommandContext()
+		ctx.cwd = root
+		ctx.hasUI = false
+		ctx.isProjectTrusted = vi.fn(() => true)
+		const { api } = createExtensionApi()
+		const log = vi.spyOn(console, "log").mockImplementation(() => {})
+		vi.spyOn(console, "error").mockImplementation(() => {})
+		const summaryPath = join(root, "report.json")
+		const deps = dependencies(root, summaryPath)
+		deps.resolvePanel = resolveReviewPanel
+		const custom = customReviewLensFixture("local-lens", "Local Lens", "Check local behavior.")
+		deps.loadConfig = vi.fn(() => ({
+			review: customReviewLensConfigFixture([custom]),
+		})) as unknown as ReviewCommandDependencies["loadConfig"]
+		deps.runPanel = vi.fn(async () => ({
+			progress: {
+				lenses: [
+					{
+						id: "local-lens",
+						name: "Local Lens",
+						source: "global",
+						writer: "local-lens",
+						status: "failed",
+						reasons: ["Selected with --lens."],
+						candidateCount: 0,
+					},
+				],
+				coverage: { status: "partial", unfinished_lenses: ["local-lens"] },
+			},
+			findings: [],
+			summaryPath,
+			summary: reviewSummaryFixture("Coverage: partial."),
+		})) as never
+
+		await withPrintGate({ print: true }, () =>
+			runReviewCommand("working-tree --lens local-lens", ctx, api, { dependencies: deps }),
+		)
+
+		const output = log.mock.calls.map(([line]) => line).join("\n")
+		expect(output).toContain("unfinished reviewers: Local Lens.")
+		expect(output).not.toContain("local-lens")
+	})
+
+	it("sanitizes raw terminal controls at the shared review error boundary", async () => {
+		const root = sandbox()
+		const ctx = createCommandContext()
+		ctx.cwd = root
+		ctx.hasUI = false
+		const { api } = createExtensionApi()
+		const error = vi.spyOn(console, "error").mockImplementation(() => {})
+		const deps = dependencies(root, join(root, "report.json"))
+		deps.parseTarget = () => {
+			throw new ReviewTargetError(
+				"invalid_arguments",
+				"--lens: before \u001b[31mred\u001b[0m \u001b]52;c;ZWNobw==\u0007 after",
+			)
+		}
+
+		await withPrintGate({ print: true }, () =>
+			runReviewCommand("working-tree --lens unknown", ctx, api, { dependencies: deps }),
+		)
+
+		expect(error).toHaveBeenCalledExactlyOnceWith("Review error [invalid_arguments]: --lens: before red after")
+		expect(deps.resolveTarget).not.toHaveBeenCalled()
 		expect(deps.runPanel).not.toHaveBeenCalled()
 	})
 
@@ -147,7 +261,7 @@ describe("local review print mode", () => {
 			terminate("SIGINT")
 			expect(options.signal.aborted).toBe(true)
 			return {
-				progress: { coverage: { status: "partial", unfinished_lenses: ["spec"] } },
+				progress: { lenses: [], coverage: { status: "partial", unfinished_lenses: ["spec"] } },
 				findings: [],
 				summaryPath,
 				summary: reviewSummaryFixture("Coverage: partial."),
@@ -556,17 +670,32 @@ describe("local review print mode", () => {
 
 describe("manifest review print mode", () => {
 	async function runManifestReview(
-		options: { allowInstall?: boolean; plan?: boolean; wrapUp?: boolean; restoredAllowInstall?: boolean } = {},
+		options: {
+			allowInstall?: boolean
+			plan?: boolean
+			wrapUp?: boolean
+			restoredAllowInstall?: boolean
+			persistedPhase?: "setup" | "verify" | "report"
+			customLenses?: CustomReviewLensDefinition[]
+			projectCustomLenses?: CustomReviewLensDefinition[]
+			invalidCustomLenses?: CustomReviewLensConfigError[]
+			lensSelection?: string
+		} = {},
 	) {
 		const root = sandbox()
 		const contextDir = join(root, "context")
 		const outputDir = join(root, "output")
-		for (const directory of [contextDir, outputDir]) mkdirSync(directory, { recursive: true })
+		const hasCustomConfig =
+			options.customLenses !== undefined ||
+			options.projectCustomLenses !== undefined ||
+			options.invalidCustomLenses !== undefined
+		const checkoutPath = options.customLenses === undefined ? root : join(root, "review-checkout")
+		for (const directory of [contextDir, outputDir, checkoutPath]) mkdirSync(directory, { recursive: true })
 		const manifest: ReviewManifest = {
 			schema_version: "review-manifest/v1",
 			base_sha: "a".repeat(40),
 			head_sha: "b".repeat(40),
-			checkout_path: root,
+			checkout_path: checkoutPath,
 			context_dir: contextDir,
 			output_dir: outputDir,
 			deadline: new Date(Date.now() + 60_000).toISOString(),
@@ -577,6 +706,7 @@ describe("manifest review print mode", () => {
 		ctx.cwd = root
 		ctx.hasUI = false
 		ctx.mode = "print"
+		if (options.projectCustomLenses) ctx.isProjectTrusted = vi.fn(() => true)
 		Object.assign(ctx.sessionManager, { appendMessage: vi.fn() })
 		if (options.plan) {
 			setPermissionMode(
@@ -595,17 +725,33 @@ describe("manifest review print mode", () => {
 				execute: async () => ({ content: [], details: {} }),
 			})
 		}
+		const output: string[] = []
+		vi.spyOn(process.stdout, "write").mockImplementation(((
+			chunk: string | Uint8Array,
+			encodingOrCallback?: BufferEncoding | ((error?: Error | null) => void),
+			callback?: (error?: Error | null) => void,
+		) => {
+			output.push(String(chunk))
+			const done = typeof encodingOrCallback === "function" ? encodingOrCallback : callback
+			done?.()
+			return true
+		}) as typeof process.stdout.write)
 		const error = vi.spyOn(console, "error").mockImplementation(() => {})
 		const summaryPath = join(outputDir, "summary", "final.json")
-		const selection = resolveReviewPanel({ lenses: ["spec"] })
+		const customLenses = options.customLenses ?? []
+		const stateLensIds = customLenses.length ? customLenses.map((lens) => lens.id) : ["spec"]
+		const selection = resolveReviewPanel({ lenses: stateLensIds, customLenses })
 		const state = createInitialPanelState(
 			manifestTarget(manifest),
 			selection,
-			{ lenses: ["spec"], all: false },
+			{ lenses: stateLensIds, all: false, customLenses },
 			outputDir,
 		)
 		state.allowInstall = options.restoredAllowInstall === true
-		for (const lens of state.lenses) lens.status = "submitted"
+		for (const lens of state.lenses) {
+			lens.status = "submitted"
+			if (options.persistedPhase && options.persistedPhase !== "setup") lens.candidateIds = ["spec-1", "spec-2"]
+		}
 		state.coverage = coverageFor(state, [])
 		const result: ReviewPanelResult = {
 			state,
@@ -615,9 +761,45 @@ describe("manifest review print mode", () => {
 			summaryPath,
 			summary: reviewSummaryFixture(),
 		}
-		const runPanel = vi.fn(async () => result)
-		const wrapUp = vi.fn(async (_options: WrapUpReviewPanelOptions) => result)
+		const runPanel = vi.fn(async (_options: RunReviewPanelOptions) => result)
+		const wrapUp = vi.fn(async (wrapOptions: WrapUpReviewPanelOptions) => {
+			if (options.persistedPhase) {
+				const orchestration: ReviewOrchestrationProgress = {
+					phase:
+						options.persistedPhase === "report"
+							? "finalizing"
+							: options.persistedPhase === "verify"
+								? "reconciling"
+								: "setup",
+					fallback: false,
+					followUps:
+						options.persistedPhase === "setup"
+							? []
+							: [
+									{ id: "follow-up-1", status: "submitted", candidateCount: 2 },
+									{ id: "follow-up-2", status: "cancelled", candidateCount: 0 },
+								],
+				}
+				wrapOptions.onRestore?.({
+					progress: progressFor(state, options.persistedPhase === "setup" ? "setup" : "reconciling"),
+					orchestration,
+				})
+				if (options.persistedPhase === "verify") {
+					wrapOptions.onOrchestrationProgress?.({ ...orchestration, phase: "finalizing" })
+				}
+			}
+			return result
+		})
 		const deps = dependencies(root, summaryPath)
+		if (hasCustomConfig) {
+			deps.resolvePanel = resolveReviewPanel
+			deps.loadConfig = vi.fn((loadOptions?: { includeProject?: boolean }) => ({
+				review: customReviewLensConfigFixture(
+					[...customLenses, ...(loadOptions?.includeProject === false ? [] : (options.projectCustomLenses ?? []))],
+					options.invalidCustomLenses,
+				),
+			})) as unknown as ReviewCommandDependencies["loadConfig"]
+		}
 		deps.runPanel = runPanel
 		deps.wrapUp = wrapUp
 		deps.prepareManifest = vi.fn(async (input: ReviewManifest) => ({
@@ -636,16 +818,190 @@ describe("manifest review print mode", () => {
 			...(options.allowInstall ? ["--allow-install"] : []),
 		])
 
+		const configuredIds =
+			options.lensSelection ??
+			[...customLenses.map((lens) => lens.id), ...(options.invalidCustomLenses ?? []).map((lens) => lens.id)].join(",")
+		const command = options.wrapUp
+			? "wrap-up"
+			: `--manifest ${manifestPath}${configuredIds ? ` --lens ${configuredIds}` : ""}`
 		await withPrintGate({ print: true }, () =>
-			runReviewCommand(options.wrapUp ? "wrap-up" : `--manifest ${manifestPath}`, ctx, api, {
+			runReviewCommand(command, ctx, api, {
 				dependencies: deps,
 				resumed: options.wrapUp === true,
 			}),
 		)
 
-		const trust = options.wrapUp ? undefined : JSON.parse(readFileSync(join(outputDir, "state", "trust.json"), "utf8"))
-		return { runPanel, wrapUp, result, trust, error }
+		const trustPath = join(outputDir, "state", "trust.json")
+		const trust = !options.wrapUp && existsSync(trustPath) ? JSON.parse(readFileSync(trustPath, "utf8")) : undefined
+		const events = output
+			.join("")
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => JSON.parse(line) as { type: string })
+		const progress = events.filter((event): event is ReviewProgressEvent => event.type === "review_progress")
+		return { runPanel, wrapUp, result, trust, error, events, progress, loadConfig: deps.loadConfig }
 	}
+
+	function expectMonotonicProgress(progress: ReviewProgressEvent[]): void {
+		const phases = ["setup", "review", "verify", "report", "done"]
+		for (const [index, event] of progress.entries()) {
+			const previous = progress[index - 1]
+			if (!previous) continue
+			expect(phases.indexOf(event.phase)).toBeGreaterThanOrEqual(phases.indexOf(previous.phase))
+			expect(event.verify.done).toBeGreaterThanOrEqual(previous.verify.done)
+			for (const [lensIndex, lens] of event.lenses.entries()) {
+				expect(lens.candidates).toBeGreaterThanOrEqual(previous.lenses[lensIndex]?.candidates ?? 0)
+			}
+		}
+	}
+
+	it.each([
+		"verify",
+		"report",
+	] as const)("starts wrap-up on persisted $persistedPhase progress without resetting", async (persistedPhase) => {
+		const { progress } = await runManifestReview({ wrapUp: true, persistedPhase })
+
+		expect(progress[0]).toMatchObject({
+			phase: persistedPhase,
+			lenses: [{ id: "spec", status: "submitted", candidates: 2 }],
+			verify: { queued: 0, running: 0, done: 2 },
+		})
+		expect(progress.some((event) => event.phase === "setup")).toBe(false)
+		expect(progress.at(-1)?.phase).toBe("done")
+		expectMonotonicProgress(progress)
+	})
+
+	it("starts wrap-up at setup when no persisted progress can be restored", async () => {
+		const { progress } = await runManifestReview({ wrapUp: true })
+
+		expect(progress[0]?.phase).toBe("setup")
+		expectMonotonicProgress(progress)
+	})
+
+	it("keeps a fresh manifest review on the ordinary setup-first lifecycle", async () => {
+		const { progress } = await runManifestReview()
+
+		expect(progress[0]?.phase).toBe("setup")
+		expect(progress.at(-1)?.phase).toBe("done")
+		expectMonotonicProgress(progress)
+	})
+
+	it("loads named global custom lenses through the manifest command", async () => {
+		const custom = customReviewLensFixture("manifest-lens", "Manifest Lens", "Check the manifest command path.")
+		const { runPanel, loadConfig } = await runManifestReview({ customLenses: [custom] })
+
+		expect(loadConfig).toHaveBeenCalledWith(expect.objectContaining({ includeProject: false }))
+		expect(runPanel).toHaveBeenCalledWith(expect.objectContaining({ customLenses: [custom] }))
+		const panelInput = runPanel.mock.calls[0]?.[0]
+		if (!panelInput) throw new Error("Expected the manifest command to invoke the panel")
+		expect(panelInput.target.scope.checkoutPath).toContain("review-checkout")
+	})
+
+	it("rejects an invalid configured lens through the manifest command", async () => {
+		const invalid = {
+			id: "broken",
+			source: "global" as const,
+			error: 'review.lenses["broken"] focus must contain 1-1000 characters after trimming.',
+		}
+		const { runPanel, error } = await runManifestReview({ invalidCustomLenses: [invalid] })
+
+		expect(process.exitCode).toBe(1)
+		expect(error).toHaveBeenCalledWith(`Review error [invalid_arguments]: ${invalid.error} Source: global config.`)
+		expect(runPanel).not.toHaveBeenCalled()
+	})
+
+	it("reports a selected overlong config key instead of calling it unknown", async () => {
+		const id = "a".repeat(33)
+		const invalid = {
+			id,
+			source: "global" as const,
+			error: `review.lenses[${JSON.stringify(id)}] key must start with a lowercase letter and contain only lowercase letters, digits, and "-", with 1-32 characters.`,
+		}
+		const { runPanel, error } = await runManifestReview({ invalidCustomLenses: [invalid] })
+
+		expect(process.exitCode).toBe(1)
+		expect(error).toHaveBeenCalledExactlyOnceWith(
+			`Review error [invalid_arguments]: ${invalid.error} Source: global config.`,
+		)
+		expect(error).not.toHaveBeenCalledWith(expect.stringContaining("Unknown review lens"))
+		expect(runPanel).not.toHaveBeenCalled()
+	})
+
+	it("runs a built-in and warns once when a config entry reuses its ID", async () => {
+		const invalid = {
+			id: "spec",
+			source: "global" as const,
+			error: 'review.lenses["spec"] uses a reserved built-in review lens ID.',
+		}
+		const { runPanel, error, events } = await runManifestReview({
+			invalidCustomLenses: [invalid],
+			lensSelection: "spec",
+		})
+
+		expect(runPanel).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ lenses: ["spec"] }))
+		expect(error).toHaveBeenCalledExactlyOnceWith(`Invalid review lens config: ${invalid.error} Source: global config.`)
+		expect(events.length).toBeGreaterThan(0)
+		expect(events.every((event) => typeof event.type === "string")).toBe(true)
+	})
+
+	it("warns once for an invalid entry that was not selected and keeps JSON output valid", async () => {
+		const invalid = {
+			id: "broken",
+			source: "global" as const,
+			error: 'review.lenses["broken"] has unknown field "extra".',
+		}
+		const { runPanel, error, events } = await runManifestReview({
+			invalidCustomLenses: [invalid],
+			lensSelection: "spec",
+		})
+
+		expect(runPanel).toHaveBeenCalledOnce()
+		expect(error).toHaveBeenCalledExactlyOnceWith(`Invalid review lens config: ${invalid.error} Source: global config.`)
+		expect(events.length).toBeGreaterThan(0)
+		expect(events.every((event) => typeof event.type === "string")).toBe(true)
+	})
+
+	it("keeps the unknown-lens error unchanged for a truly unknown ID", async () => {
+		const { runPanel, error } = await runManifestReview({ customLenses: [], lensSelection: "missing" })
+
+		expect(process.exitCode).toBe(1)
+		expect(error).toHaveBeenCalledExactlyOnceWith(
+			'Review error [invalid_arguments]: Unknown review lens "missing". Available lenses: spec, standards, operational, adversarial, security. Use --all to run every built-in lens.',
+		)
+		expect(runPanel).not.toHaveBeenCalled()
+	})
+
+	it("ignores project-config lenses in manifest mode even when trusted", async () => {
+		const project = customReviewLensFixture(
+			"project-only",
+			"Project Only",
+			"Project instructions must not reach the reviewer.",
+			"project",
+		)
+		const { runPanel, error, loadConfig } = await runManifestReview({
+			projectCustomLenses: [project],
+			lensSelection: project.id,
+		})
+
+		expect(loadConfig).toHaveBeenCalledWith(expect.objectContaining({ includeProject: false }))
+		expect(error).toHaveBeenCalledWith(expect.stringContaining(`Unknown review lens "${project.id}"`))
+		expect(runPanel).not.toHaveBeenCalled()
+	})
+
+	it("resumes persisted custom definitions without rereading changed config", async () => {
+		const stored = customReviewLensFixture(
+			"stored-lens",
+			"Stored Lens",
+			"The originally validated focus remains authoritative.",
+			"project",
+		)
+		const { wrapUp, loadConfig, result } = await runManifestReview({ wrapUp: true, customLenses: [stored] })
+
+		expect(wrapUp).toHaveBeenCalledOnce()
+		expect(loadConfig).not.toHaveBeenCalled()
+		expect(result.state.panel.customLenses).toEqual([stored])
+		expect(result.state.lenses[0]).toMatchObject({ id: stored.id, name: stored.name, source: "project" })
+	})
 
 	it.each([
 		{ allowInstall: true, expected: true },

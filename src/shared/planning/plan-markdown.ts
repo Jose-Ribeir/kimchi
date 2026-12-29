@@ -1,13 +1,8 @@
 /**
  * # Plan Markdown Persistence
  *
- * The single implementation for writing plan artifacts to disk. Both
- * planning flows converge here:
- *
- * | Flow | Written when | Filename |
- * |---|---|---|
- * | adhoc plan mode | plan is produced (`submit_plan` tool call) | `<slug-of-plan-title>.md` |
- * | ferment scoping | `propose_ferment_scoping` builds the plan | `ferment-<slug>-<first12(fermentId)>.md` |
+ * The single implementation for writing Plan artifacts to disk when the
+ * `submit_plan` tool produces a completed plan.
  *
  * Editable files live under `<cwd>/.kimchi/plans/` and are overwritten on
  * rework. Plans with a work ID also retain each content version under the
@@ -25,6 +20,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent"
 import { isWorkId } from "@getkimchi/kimchi-bridge/ledger"
 import { debugWorkAttribution } from "@getkimchi/kimchi-bridge/reconcile"
 import { writeFileAtomic } from "../../config/json.js"
+import { logTuiNotice } from "../../tui-console.js"
 
 /** Canonical directory (relative to the project cwd) for plan markdown files. */
 export const PLAN_DIR = ".kimchi/plans"
@@ -40,7 +36,7 @@ export const PLAN_LOCATION_NOTE =
 
 /**
  * Context-aware plan persistence note for prompt injection. When the harness
- * saves plans (plan permission mode, ferment scoping), use `persistence: "harness"`
+ * saves plans (Plan permission mode), use `persistence: "harness"`
  * to tell the model not to write plan files itself. When an agent must write
  * the plan file (e.g. delegated Plan agent in orchestration mode), use
  * `persistence: "agent"` with the optional `activePlanPath` so the model knows
@@ -62,7 +58,7 @@ export const DEFAULT_SLUG = "untitled-plan"
 const MAX_SLUG_LENGTH = 48
 
 /**
- * Convert a human-readable name (plan title, ferment name) into a kebab-case
+ * Convert a human-readable plan title into a kebab-case
  * filename slug. Lowercase, non-alphanumeric runs collapse to `-`, trimmed,
  * capped at 48 chars. Falls back to {@link DEFAULT_SLUG} when nothing
  * usable remains.
@@ -90,18 +86,6 @@ export function derivePlanTitle(text: string): string {
 	return DEFAULT_SLUG
 }
 
-/**
- * Deterministic filename stem for a ferment's plan file: `ferment-` prefix,
- * kebab-case ferment name, and the first 12 chars of the ferment id. The
- * `ferment-` prefix keeps ferment plans visually separate from adhoc plans.
- * The 12-char id suffix avoids collisions between same-named ferments whose
- * UUIDv7 ids share a time-based prefix (the first 8 chars can collide for
- * ferments created close together).
- */
-export function fermentPlanFileName(fermentName: string, fermentId: string): string {
-	return `ferment-${slugifyPlanName(fermentName)}-${fermentId.slice(0, 12)}`
-}
-
 const WORK_ID_PREFIX = "<!-- kimchi-work-id: "
 const WORK_ID_SUFFIX = " -->"
 
@@ -126,14 +110,10 @@ export interface SavePlanMarkdownOptions {
 	readonly workId?: string
 }
 
-/** Shown after {@link savePlanMarkdown} kept an attributed plan without its retained copy. */
-export const UNRETAINED_PLAN_NOTICE =
-	"plan saved without its retained copy; naming or pasting it later will not continue its work, but /work <plan path> still selects it"
-
 /**
  * Write (or overwrite in place) a plan markdown file under
  * `<cwd>/.kimchi/plans/<slug(name)>.md` and retain its version when attributed.
- * Local save errors propagate; a failed retained copy warns without blocking review.
+ * Local save errors propagate; a failed retained copy is logged without blocking review.
  */
 export function savePlanMarkdown(opts: SavePlanMarkdownOptions): {
 	path: string
@@ -162,8 +142,11 @@ export function savePlanMarkdown(opts: SavePlanMarkdownOptions): {
 			writeFileAtomic(snapshotPath, content)
 			return { path: filePath, snapshotPath, contentHash: hash }
 		} catch (error) {
-			// Callers show their own notice; terminal output would corrupt the TUI.
+			// The local plan was saved; log the retained-copy failure without blocking review.
 			debugWorkAttribution("Could not retain plan version:", error)
+			logTuiNotice(
+				`plan saved to ${filePath} but its retained copy failed: ${error instanceof Error ? error.message : String(error)}; naming this plan later will not continue its work`,
+			)
 		}
 	}
 	return { path: filePath }

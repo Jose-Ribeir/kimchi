@@ -206,6 +206,13 @@ export function getClientOptedIntoModelThinking(capabilities: ClientCapabilities
 }
 
 /**
+ * Agent capability for the full project-trust surface: the
+ * `_kimchi.dev/*project_trust*` methods and their complete payload schema.
+ * Clients that recognize it use the full schema.
+ */
+export const PROJECT_TRUST_CAPABILITY = "projectTrust"
+
+/**
  * Client opt-in for messages between Kimchi sessions on one machine (docs/session-messages.md): the session
  * opens an inbox, gets list_agents and message_agent, and reads @tags in prompts. A received message starts a run
  * no prompt owns, so it also needs backgroundRuns. No RFD covers messages between unrelated live sessions;
@@ -237,4 +244,9 @@ export function kimchiDevMetaOf<T>(payload: T): KimchiDevMeta<T> {
 // declare elicitation support, so any non-null value is enough.
 export function getClientSupportsElicitation(capabilities: ClientCapabilities | undefined): boolean {
 	return capabilities?.elicitation?.form != null
+}
+
+/** ACP v1 native ID-addressed compaction updates require an explicit `{}` opt-in. */
+export function getClientSupportsCompaction(capabilities: ClientCapabilities | undefined): boolean {
+	return capabilities?.session?.compaction != null
 }

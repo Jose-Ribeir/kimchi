@@ -233,6 +233,7 @@ describe("skill invocation title input", () => {
 			skillName: "diagnosing-bugs",
 			remainingText: args,
 			skillContent,
+			skillDir: "/skills/diagnosing-bugs",
 		})
 		expect(expanded.length).toBeGreaterThan(500)
 		const ctx = createMockCtx([{ type: "message", message: { role: "user", content: expanded } }])
@@ -250,6 +251,7 @@ describe("skill invocation title input", () => {
 			skillName: "gatekeeper",
 			remainingText: "",
 			skillContent,
+			skillDir: "/skills/gatekeeper",
 		})
 		const ctx = createMockCtx([{ type: "message", message: { role: "user", content: expanded } }])
 		const hint = extractFirstUserMessage(ctx as never) ?? ""
@@ -267,6 +269,7 @@ describe("skill invocation title input", () => {
 			skillName: "gatekeeper",
 			remainingText: "",
 			skillContent: "Skill instructions. ".repeat(200),
+			skillDir: "/skills/gatekeeper",
 		})
 		const ctx = createMockCtx([
 			{ type: "message", message: { role: "user", content: "Fix the resume menu jumping on scroll" } },
@@ -284,6 +287,7 @@ describe("skill invocation title input", () => {
 			skillName: "diagnosing-bugs",
 			remainingText: args,
 			skillContent: "Skill instructions. ".repeat(200),
+			skillDir: "/skills/diagnosing-bugs",
 		})
 		const ctx = createMockCtx([
 			{ type: "message", message: { role: "user", content: "First task about refactoring the parser module" } },
@@ -386,7 +390,8 @@ describe("suggestSessionName", () => {
 		expect(usage[1].nativeUsage).toMatchObject({ responseId: "chat-title", actualModel: "title-model" })
 	})
 
-	it.each(["identity", "request"])("keeps naming available when %s persistence fails", async (stage) => {
+	it.each(["identity", "request"])("keeps naming available and only logs when %s persistence fails", async (stage) => {
+		const warning = vi.spyOn(console, "warn").mockImplementation(() => {})
 		mockLoadConfig.mockReturnValue({ apiKey: "test-key", llmEndpoint: "https://llm.test/openai/v1" })
 		const ctx = createContext({ cwd: attributionDir })
 		if (stage === "request") {
@@ -402,7 +407,9 @@ describe("suggestSessionName", () => {
 		vi.stubGlobal("fetch", fetchMock)
 		expect(await suggestSessionName(ctx, "Task", true)).toBe("Still named")
 		expect(fetchMock).toHaveBeenCalledOnce()
-		expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("Work attribution unavailable"), "warning")
+		expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("Work attribution unavailable"), "warning")
+		expect(warning).toHaveBeenCalledWith("kimchi: work attribution unavailable: attribution storage unavailable")
+		warning.mockRestore()
 	})
 
 	it("names via the SSO credential (bearer + org header) when no API key is configured", async () => {

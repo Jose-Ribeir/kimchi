@@ -7,7 +7,7 @@
 // check-in gate releases work tools after a confirmation that writes
 // nothing — with the gate state published under plan `_meta["kimchi.dev"]`.
 
-import { readFileSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import type { Plan } from "@agentclientprotocol/sdk/unstable"
@@ -43,13 +43,13 @@ describe("ACP integration — todo closure and check-in gate", () => {
 		fixture = await startAcpFixture({
 			artifactName: "acp-todos-checkin",
 			responses: [
-				// Prompt 1: plan only. The create_todos write reconciles, so the
+				// Prompt 1: plan only. The todos write reconciles, so the
 				// text-only answer needs no cleanup continuation.
 				{
 					toolCalls: [
 						{
 							function: {
-								name: "create_todos",
+								name: "todos",
 								arguments: JSON.stringify({
 									todos: [{ content: "Publish after approval", status: "pending" }],
 								}),
@@ -65,8 +65,12 @@ describe("ACP integration — todo closure and check-in gate", () => {
 					toolCalls: [
 						{
 							function: {
-								name: "mark_todo",
-								arguments: JSON.stringify({ id: 1, status: "pending", note: "Deferred until approval" }),
+								name: "todos",
+								arguments: JSON.stringify({
+									todos: [
+										{ id: 1, content: "Publish after approval", status: "pending", note: "Deferred until approval" },
+									],
+								}),
 							},
 						},
 					],
@@ -79,11 +83,8 @@ describe("ACP integration — todo closure and check-in gate", () => {
 					toolCalls: [
 						{
 							function: {
-								name: "confirm_todos",
-								arguments: JSON.stringify({
-									inputRevision: 3,
-									expected: [{ id: 1, status: "pending" }],
-								}),
+								name: "todos",
+								arguments: JSON.stringify({ confirm: 3 }),
 							},
 						},
 					],
@@ -98,8 +99,10 @@ describe("ACP integration — todo closure and check-in gate", () => {
 					toolCalls: [
 						{
 							function: {
-								name: "mark_todo",
-								arguments: JSON.stringify({ id: 1, status: "pending", note: "Still deferred" }),
+								name: "todos",
+								arguments: JSON.stringify({
+									todos: [{ id: 1, content: "Publish after approval", status: "pending", note: "Still deferred" }],
+								}),
 							},
 						},
 					],
@@ -205,7 +208,7 @@ describe("ACP integration — gated-input revision supersession", () => {
 					toolCalls: [
 						{
 							function: {
-								name: "create_todos",
+								name: "todos",
 								arguments: JSON.stringify({ todos: [{ content: "Verify the input", status: "pending" }] }),
 							},
 						},
@@ -235,8 +238,8 @@ describe("ACP integration — gated-input revision supersession", () => {
 					toolCalls: [
 						{
 							function: {
-								name: "confirm_todos",
-								arguments: JSON.stringify({ inputRevision: 2, expected: [{ id: 1, status: "pending" }] }),
+								name: "todos",
+								arguments: JSON.stringify({ confirm: 2 }),
 							},
 						},
 					],
@@ -246,8 +249,8 @@ describe("ACP integration — gated-input revision supersession", () => {
 					toolCalls: [
 						{
 							function: {
-								name: "confirm_todos",
-								arguments: JSON.stringify({ inputRevision: 3, expected: [{ id: 1, status: "pending" }] }),
+								name: "todos",
+								arguments: JSON.stringify({ confirm: 3 }),
 							},
 						},
 					],
@@ -300,7 +303,7 @@ describe("ACP integration — gated-input revision supersession", () => {
 		// confirmation was rejected as stale, only revision 3 released work,
 		// no block ever carried revision 3, and the work ran.
 		const history = JSON.stringify(providerBodies(fixture))
-		expect(history).toContain("The accepted input revision is now 3 (you confirmed revision 2)")
+		expect(history).toContain("The accepted input revision is now 3 (you confirmed 2)")
 		expect(history).toContain("Confirmed 1 todos")
 		expect(history).not.toContain("check-in pending (input revision 3)")
 		expect(history).toContain("resumed")
@@ -326,7 +329,7 @@ describe("ACP integration — staleness escalation", () => {
 					toolCalls: [
 						{
 							function: {
-								name: "create_todos",
+								name: "todos",
 								arguments: JSON.stringify({ todos: [{ content: "Long task", status: "in_progress" }] }),
 							},
 						},
@@ -336,24 +339,24 @@ describe("ACP integration — staleness escalation", () => {
 				// The 51st work call is blocked: the list aged past 50 while
 				// ignoring delivered boundary-30+ reminders, so the gate opened.
 				workCall(50),
-				// A wrong confirmation is rejected with the actual state…
+				// A wrong-revision confirmation is rejected with the actual state…
 				{
 					toolCalls: [
 						{
 							function: {
-								name: "confirm_todos",
-								arguments: JSON.stringify({ inputRevision: 1, expected: [{ id: 1, status: "completed" }] }),
+								name: "todos",
+								arguments: JSON.stringify({ confirm: 7 }),
 							},
 						},
 					],
 				},
-				// …and the matching one resumes work.
+				// …and the pending revision resumes work.
 				{
 					toolCalls: [
 						{
 							function: {
-								name: "confirm_todos",
-								arguments: JSON.stringify({ inputRevision: 1, expected: [{ id: 1, status: "in_progress" }] }),
+								name: "todos",
+								arguments: JSON.stringify({ confirm: 1 }),
 							},
 						},
 					],
@@ -387,8 +390,8 @@ describe("ACP integration — staleness escalation", () => {
 		expect(history).toContain("50 changes since the global todo list was last updated")
 		// The gate blocked the 51st work call with the check-in reason.
 		expect(history).toContain("check-in pending (input revision 1)")
-		// The wrong confirmation was rejected with the actual state…
-		expect(history).toContain("status mismatches")
+		// The wrong-revision confirmation was rejected with the actual state…
+		expect(history).toContain("accepted input revision is now 1")
 		expect(history).toContain("[in_progress] #1 Long task")
 		// …the right one resumed work.
 		expect(history).toContain("Confirmed 1 todos")
@@ -417,7 +420,7 @@ function expensiveWriteResponses() {
 			toolCalls: [
 				{
 					function: {
-						name: "create_todos",
+						name: "todos",
 						arguments: JSON.stringify({ todos: [{ content: "Write the payload", status: "pending" }] }),
 					},
 				},
@@ -438,8 +441,8 @@ function expensiveWriteResponses() {
 			toolCalls: [
 				{
 					function: {
-						name: "confirm_todos",
-						arguments: JSON.stringify({ inputRevision: 2, expected: [{ id: 1, status: "pending" }] }),
+						name: "todos",
+						arguments: JSON.stringify({ confirm: 2 }),
 					},
 				},
 			],
@@ -489,6 +492,120 @@ async function replaySince(fixture: AcpFixture, sessionId: string, updateCount: 
 	return JSON.stringify(fixture.client.sessionUpdates.slice(updateCount))
 }
 
+const CREATE_CODEMODE_TODO_SCRIPT = [
+	"// @description: Create the unfinished todo used to open the check-in gate",
+	'return await tools.todos({ todos: [{ content: "Verify nested reconciliation", status: "pending" }] });',
+].join("\n")
+
+const RECONCILE_CODEMODE_TODO_SCRIPT = [
+	"// @description: Block work before confirmation, then reconcile and complete the task",
+	'await tools.bash({ command: "printf \'must not execute\\n\' > before-confirmation.txt" }).catch(() => "blocked");',
+	"await tools.todos({ confirm: 2 });",
+	"const work = await tools.bash({ command: \"printf 'nested work ran\\n'\" });",
+	'await tools.todos({ todos: [{ id: 1, content: "Verify nested reconciliation", status: "completed" }] });',
+	'return { work, recovery: "complete" };',
+].join("\n")
+
+describe("ACP integration — codemode-only check-in reconciliation", () => {
+	it(
+		"preserves blocked-work reminders after swallowed nested attempts, live and on replay",
+		async () => {
+			const fixture = await startAcpFixture({
+				artifactName: "todo-checkin-codemode-only",
+				extraArgs: ["--yolo"],
+				settings: { codemode: { mode: "only" } },
+				responses: [
+					{
+						toolCalls: [
+							{
+								function: {
+									name: "codemode",
+									arguments: JSON.stringify({ code: CREATE_CODEMODE_TODO_SCRIPT }),
+								},
+							},
+						],
+					},
+					{ stream: ["Todo created."] },
+					// The outer codemode call counts as work, so the terminal cleanup
+					// continuation fires once; leave the unfinished todo intact.
+					{ stream: ["<done>"] },
+					{
+						toolCalls: [
+							{
+								function: {
+									name: "codemode",
+									arguments: JSON.stringify({ code: RECONCILE_CODEMODE_TODO_SCRIPT }),
+								},
+							},
+						],
+					},
+					{ stream: ["Nested reconciliation and work completed."] },
+				],
+			})
+			try {
+				const sessionId = await newSession(fixture, fixture.workDir)
+				expect((await prompt(fixture, sessionId, "Create the pending verification todo")).stopReason).toBe("end_turn")
+				expect((await prompt(fixture, sessionId, "Confirm the todo and run the verification")).stopReason).toBe(
+					"end_turn",
+				)
+
+				const outerCall = fixture.client.sessionUpdates.find(
+					(update) =>
+						update.sessionId === sessionId &&
+						update.update.sessionUpdate === "tool_call" &&
+						(update.update.rawInput as { code?: string } | undefined)?.code === RECONCILE_CODEMODE_TODO_SCRIPT,
+				)
+				if (outerCall?.update.sessionUpdate !== "tool_call") throw new Error("Missing reconciliation codemode call")
+				const output = JSON.parse(terminalRawOutput(fixture, sessionId, outerCall.update.toolCallId)) as {
+					details?: { calls?: Array<{ name: string; status: string }> }
+				}
+				expect(output.details?.calls).toEqual([
+					expect.objectContaining({ name: "bash", status: "error" }),
+					expect.objectContaining({ name: "todos", status: "ok" }),
+					expect.objectContaining({ name: "bash", status: "ok" }),
+					expect.objectContaining({ name: "todos", status: "ok" }),
+				])
+				expect(existsSync(join(fixture.workDir, "before-confirmation.txt"))).toBe(false)
+				const serialized = JSON.stringify(output)
+				expect(serialized).toContain("nested work ran")
+				expect(serialized).toContain("1 tool call was blocked by this check-in before it closed")
+				expect(serialized).toContain(
+					"If this script did not already do so, re-issue it (or its updated equivalent) now",
+				)
+				expect(
+					serialized.split("If this script did not already do so, re-issue it (or its updated equivalent) now").length -
+						1,
+				).toBe(1)
+
+				const replayStart = fixture.client.sessionUpdates.length
+				await fixture.conn.request("session/load", { sessionId, cwd: fixture.workDir, mcpServers: [] })
+				const replayCall = fixture.client.sessionUpdates
+					.slice(replayStart)
+					.find(
+						(update) =>
+							update.sessionId === sessionId &&
+							update.update.sessionUpdate === "tool_call" &&
+							(update.update.rawInput as { code?: string } | undefined)?.code === RECONCILE_CODEMODE_TODO_SCRIPT,
+					)
+				if (replayCall?.update.sessionUpdate !== "tool_call") throw new Error("Missing replayed codemode call")
+				const replaySerialized = terminalRawOutput(fixture, sessionId, replayCall.update.toolCallId)
+				expect(replaySerialized).toContain("nested work ran")
+				expect(replaySerialized).toContain("1 tool call was blocked by this check-in before it closed")
+				expect(replaySerialized).toContain(
+					"If this script did not already do so, re-issue it (or its updated equivalent) now",
+				)
+				expect(
+					replaySerialized.split("If this script did not already do so, re-issue it (or its updated equivalent) now")
+						.length - 1,
+				).toBe(1)
+			} finally {
+				await fixture.stop()
+			}
+		},
+		PROMPT_TIMEOUT_MS * 2,
+	)
+})
+
 describe("ACP integration — legacy large-write check-in behavior", () => {
 	it("keeps large writes gated in every ACP client and preserves the result on replay", async () => {
 		const fixture = await startAcpFixture({
@@ -507,6 +624,10 @@ describe("ACP integration — legacy large-write check-in behavior", () => {
 			expect(calls).toHaveLength(2)
 			expect(terminalRawOutput(fixture, sessionId, calls[0], "failed")).toContain("Todo check-in pending")
 			expect(terminalRawOutput(fixture, sessionId, calls[0], "failed")).toContain(LEGACY_GATE_COPY)
+			expect(terminalRawOutput(fixture, sessionId, calls[0], "failed")).toContain(
+				"confirm it with todos, passing {confirm: 2}",
+			)
+			expect(terminalRawOutput(fixture, sessionId, calls[0], "failed")).not.toContain("confirm_todos")
 			expect(terminalRawOutput(fixture, sessionId, calls[1])).toContain("Successfully wrote")
 			expect(terminalRawOutput(fixture, sessionId, calls[1])).not.toContain(DEFERRED_REMINDER)
 

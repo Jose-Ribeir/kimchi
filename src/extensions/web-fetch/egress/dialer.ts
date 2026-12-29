@@ -48,22 +48,25 @@ const defaultLookup: LookupFn = (hostname) => dns.promises.lookup(hostname, { al
 const defaultConnect: ConnectFn = (target) => net.connect(target)
 
 /**
- * A checked connection. Without `forwardProxy`, the socket reaches the target itself (directly or
- * through a CONNECT tunnel), so the caller sends an origin-form request. With `forwardProxy`, the
- * socket reaches an upstream proxy, so the caller must send an absolute-form request and the
- * given proxy headers.
+ * A checked connection. The socket reaches the target itself, directly or through a CONNECT
+ * tunnel, so the caller sends an origin-form request. `forwardProxy` is retained for the explicit
+ * absolute-form request-target API, but upstream proxy dials always use CONNECT.
  */
 export interface DialResult {
 	socket: net.Socket
-	forwardProxy?: { headers: Record<string, string> }
-	/** Set when an upstream proxy resolved a name that local DNS could not, so no address was checked. */
-	addressUnchecked?: true
+	forwardProxy?: {
+		headers: Record<string, string>
+		/** The checked numeric origin address to put in the absolute-form request target. */
+		originHost: string
+	}
 }
 
 /**
- * Connects to a target after the egress policy allows it. Secure targets go through an upstream
- * proxy with CONNECT. Plain http targets use absolute-form requests instead, because common proxy
- * setups (Squid by default) refuse CONNECT to ports other than 443.
+ * Connects to a target after the egress policy allows it. Both secure and plain http targets go
+ * through an upstream proxy with CONNECT, preserving the logical Host in the origin-form request
+ * sent through the tunnel. CONNECT targets the validated numeric address by default, or the
+ * validated hostname when `policy.proxyHostnameConnect` is on.
+ * A refused CONNECT fails closed.
  */
 export async function dial(target: DialTarget, options: DialOptions): Promise<DialResult> {
 	const host = normalizeHost(target.host)
@@ -76,6 +79,7 @@ export async function dial(target: DialTarget, options: DialOptions): Promise<Di
 	}
 	const proxyEnv = options.proxyEnv ?? resolveProxyEnv()
 	const proxy = proxyForTarget(proxyEnv, target)
+	const hostnameConnect = options.policy.proxyHostnameConnect ?? false
 
 	throwIfAborted(options.signal)
 	const block = checkHost(target.host, options.policy)
@@ -92,17 +96,16 @@ export async function dial(target: DialTarget, options: DialOptions): Promise<Di
 		return { socket: await connectChecked(addresses, target.port, connectOptions) }
 	}
 
-	let addressUnchecked = false
-	if (literal === undefined) {
-		// Names that only the proxy can resolve still pass the hostname rules above.
-		const answers = await withAbort(
-			lookupAnswers(lookup, host).catch(() => []),
-			options.signal,
-		)
-		checkedAddresses(host, answers, options.policy)
-		addressUnchecked = answers.length === 0
+	let originHost = literal
+	if (originHost === undefined) {
+		// Resolve and validate locally in both modes. Numeric pinning keeps the upstream proxy from
+		// choosing a different address; the explicit hostname opt-in delegates the final resolution
+		// to a hostname-filtering proxy (for example a nono sandbox proxy).
+		const answers = await withAbort(lookupAnswers(lookup, host), options.signal)
+		if (answers.length === 0) throw dnsNotFound(host)
+		originHost = checkedAddresses(host, answers, options.policy)[0]
 	}
-	const marker = addressUnchecked ? { addressUnchecked: true as const } : {}
+	if (originHost === undefined) throw dnsNotFound(host)
 
 	const proxyHeaders = proxyAuthorizationHeaders(proxy)
 	const { host: proxyHost, port: proxyPort } = hostPort(proxy)
@@ -111,8 +114,8 @@ export async function dial(target: DialTarget, options: DialOptions): Promise<Di
 	if (proxy.protocol === "https:") {
 		socket = await connectProxyTLS(socket, proxyHost, proxySettingName(proxyEnv, target.secure), options)
 	}
-	if (!target.secure) return { socket, forwardProxy: { headers: proxyHeaders }, ...marker }
-	return { socket: await connectTunnel(socket, host, target.port, proxyHeaders, options.signal), ...marker }
+	const tunnelHost = hostnameConnect && literal === undefined ? host : originHost
+	return { socket: await connectTunnel(socket, tunnelHost, target.port, proxyHeaders, options.signal) }
 }
 
 /**
@@ -333,11 +336,13 @@ function connectTunnel(
 
 function checkedAddresses(host: string, answers: Array<{ address: string }>, policy: EgressPolicy): string[] {
 	return answers.map(({ address }) => {
-		const verdict = checkAddress(address, policy)
+		const canonical = net.isIP(address) === 6 ? literalAddress(`[${address}]`) : literalAddress(address)
+		if (canonical === undefined) throw dnsNotFound(host)
+		const verdict = checkAddress(canonical, policy)
 		if (!verdict.allowed) {
-			throw new EgressBlockedError({ host, address, reason: verdict.reason, optInHelps: verdict.optInHelps })
+			throw new EgressBlockedError({ host, address: canonical, reason: verdict.reason, optInHelps: verdict.optInHelps })
 		}
-		return address
+		return canonical
 	})
 }
 

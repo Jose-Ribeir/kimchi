@@ -20,7 +20,10 @@ vi.mock("../../sandbox/cloud/auth.js", () => ({ authenticateWorkspace: vi.fn() }
 vi.mock("../../auth/gateway-credentials.js", () => ({
 	resolveGatewayCredentials: vi.fn(() => ({ token: "fake-key", source: "api-key" })),
 }))
-vi.mock("../ferment/prompt-ui.js", () => ({ withWorkingHidden: vi.fn((_ui, fn) => fn()) }))
+vi.mock("../ui.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../ui.js")>()
+	return { ...actual, withWorkingHidden: vi.fn((_ctx, fn) => fn()) }
+})
 vi.mock("../herdr-events.js", () => ({ withBlocked: vi.fn((_events, _label, fn) => fn()) }))
 vi.mock("../steer-marker.js", () => ({ markHarnessSteer: (s: string) => s }))
 vi.mock("../teleport/provisioning/constants.js", () => ({ SANDBOX_USER: "sandbox" }))
@@ -50,16 +53,6 @@ vi.mock("./plannotator-review.js", () => ({
 	newPlannotatorRequestId: () => "kimchi-test-request",
 	isPlannotatorReviewAvailable: mockIsPlannotatorReviewAvailable,
 	requestPlannotatorCodeReview: mockRequestPlannotatorCodeReview,
-}))
-const { mockApplyAndPersist, mockSetActive } = vi.hoisted(() => ({
-	mockApplyAndPersist: vi.fn(),
-	mockSetActive: vi.fn(),
-}))
-vi.mock("../ferment/tool-helpers.js", () => ({
-	createApplyAndPersist: vi.fn(() => mockApplyAndPersist),
-}))
-vi.mock("../ferment/runtime.js", () => ({
-	defaultFermentRuntime: { setActive: mockSetActive, getActive: vi.fn(() => undefined) },
 }))
 const { mockOpen } = vi.hoisted(() => ({ mockOpen: vi.fn() }))
 vi.mock("open", () => ({ default: mockOpen }))
@@ -126,7 +119,6 @@ function makePi(): ExtensionAPI & { _sentMessages: { content: string }[] } {
 describe("handleRemoteCompletion", () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
-		mockApplyAndPersist.mockReturnValue({ ok: false })
 	})
 
 	it("always injects transcript path into steer message when user picks Review", async () => {
@@ -270,6 +262,34 @@ describe("handleRemoteCompletion", () => {
 		expect(pi.sendMessage).toHaveBeenCalledTimes(1)
 	})
 
+	it("Open in IDE shows the link when the browser cannot be opened", async () => {
+		const pi = makePi()
+		const ctx = makeCtx()
+		mockOpen.mockRejectedValueOnce(new Error("spawn xdg-open ENOENT"))
+		;(ctx.ui.select as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce("Open in IDE")
+			.mockResolvedValueOnce("Pull the changes to my machine and finish")
+
+		await handleRemoteCompletion(pi, ctx, "remote result", "plan", {
+			transcriptPath: "/tmp/transcripts/agent-1.jsonl",
+			agentId: "agent-1",
+			remoteSession: {
+				workspaceId: "ws-1",
+				sessionName: "acp-x",
+				wsUrl: "wss://worker.example.com/ws-1/remote",
+				host: "worker.example.com",
+				cwd: "/home/sandbox/acp-x",
+			},
+		})
+
+		expect(ctx.ui.notify).toHaveBeenCalledWith(
+			"Could not open the web IDE in your browser. Open this link yourself: https://app.kimchi.dev/remote-sessions/ws-1/ide?sidebarClosed=true&direct=true",
+			"warning",
+		)
+		// Non-terminal: the menu was re-offered after the failed open.
+		expect(ctx.ui.select).toHaveBeenCalledTimes(2)
+	})
+
 	it("Open in IDE honours the configured web app URL (region/env override)", async () => {
 		// mockReturnValue + restore (not *Once): the override must hold no matter
 		// how many times the flow calls resolveEndpoints — a *Once value would be
@@ -392,109 +412,11 @@ describe("handleRemoteCompletion", () => {
 			expect(pi.sendMessage).toHaveBeenCalledTimes(1)
 		})
 	})
-
-	describe("ferment lifecycle", () => {
-		const fermentId = "ferment-cloud-1"
-
-		beforeEach(() => {
-			mockApplyAndPersist.mockReturnValue({
-				ok: true,
-				ferment: {
-					id: fermentId,
-					name: "Cloud Ferment",
-					status: "paused",
-					phases: [{ id: "phase-1", name: "Phase 1", status: "planned", steps: [] }],
-				},
-			})
-		})
-
-		it("completes the ferment when user picks Sync", async () => {
-			const pi = makePi()
-			const ctx = makeCtx()
-			;(ctx.ui.select as ReturnType<typeof vi.fn>).mockResolvedValue("Pull the changes to my machine and finish")
-
-			await handleRemoteCompletion(pi, ctx, "remote result", "ferment plan", {
-				fermentId,
-				remoteSession: {
-					workspaceId: "ws-1",
-					sessionName: "s1",
-					wsUrl: "wss://w",
-					host: "w",
-					cwd: "/home/sandbox/s1",
-				},
-			})
-
-			// completeFerment resumes, skips non-terminal phases, then completes
-			expect(mockApplyAndPersist).toHaveBeenCalledWith(fermentId, { type: "resume" })
-			expect(mockApplyAndPersist).toHaveBeenCalledWith(fermentId, {
-				type: "skip_phase",
-				phaseId: "phase-1",
-				reason: "Executed in cloud sandbox",
-			})
-			expect(mockApplyAndPersist).toHaveBeenCalledWith(fermentId, {
-				type: "complete_ferment",
-				finalSummary: "Executed in cloud sandbox",
-			})
-			expect(mockSetActive).toHaveBeenCalled()
-		})
-
-		it("resumes the ferment when user picks Review and confirms", async () => {
-			const pi = makePi()
-			const ctx = makeCtx()
-			;(ctx.ui.select as ReturnType<typeof vi.fn>).mockResolvedValue(
-				"Review the remote agent's results in the local session",
-			)
-			;(ctx.ui.confirm as ReturnType<typeof vi.fn>).mockResolvedValue(true)
-
-			await handleRemoteCompletion(pi, ctx, "remote result", "ferment plan", { fermentId })
-
-			expect(mockApplyAndPersist).toHaveBeenCalledWith(fermentId, { type: "resume" })
-			expect(mockSetActive).toHaveBeenCalled()
-		})
-
-		it("does not resume the ferment when user picks Review but declines confirm", async () => {
-			const pi = makePi()
-			const ctx = makeCtx()
-			;(ctx.ui.select as ReturnType<typeof vi.fn>).mockResolvedValue(
-				"Review the remote agent's results in the local session",
-			)
-			;(ctx.ui.confirm as ReturnType<typeof vi.fn>).mockResolvedValue(false)
-
-			await handleRemoteCompletion(pi, ctx, "remote result", "ferment plan", { fermentId })
-
-			expect(mockApplyAndPersist).not.toHaveBeenCalledWith(fermentId, { type: "resume" })
-		})
-
-		it("resumes the ferment when user picks Custom and confirms", async () => {
-			const pi = makePi()
-			const ctx = makeCtx()
-			;(ctx.ui.select as ReturnType<typeof vi.fn>).mockResolvedValue("Describe what to do next")
-			;(ctx.ui.input as ReturnType<typeof vi.fn>).mockResolvedValue("write tests")
-			;(ctx.ui.confirm as ReturnType<typeof vi.fn>).mockResolvedValue(true)
-
-			await handleRemoteCompletion(pi, ctx, "remote result", "ferment plan", { fermentId })
-
-			expect(mockApplyAndPersist).toHaveBeenCalledWith(fermentId, { type: "resume" })
-		})
-
-		it("does not call applyAndPersist when no fermentId is provided", async () => {
-			const pi = makePi()
-			const ctx = makeCtx()
-			;(ctx.ui.select as ReturnType<typeof vi.fn>).mockResolvedValue(
-				"Review the remote agent's results in the local session",
-			)
-
-			await handleRemoteCompletion(pi, ctx, "remote result", "plan")
-
-			expect(mockApplyAndPersist).not.toHaveBeenCalled()
-		})
-	})
 })
 
 describe("handleRemoteFailure", () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
-		mockApplyAndPersist.mockReturnValue({ ok: false })
 	})
 
 	it("shows an error notification instead of the completion dropdown (interactive)", () => {
@@ -525,16 +447,6 @@ describe("handleRemoteFailure", () => {
 		)
 	})
 
-	it("resumes the paused ferment — a failed cloud run must not leave it paused", () => {
-		const pi = makePi()
-		const ctx = makeCtx()
-
-		handleRemoteFailure(pi, ctx, "ferment plan", { error: "boom", fermentId: "ferment-1" })
-
-		expect(mockApplyAndPersist).toHaveBeenCalledWith("ferment-1", { type: "resume" })
-		expect(ctx.ui.notify).toHaveBeenCalledWith("Remote agent failed: boom", "error")
-	})
-
 	it("steers the local agent in headless sessions (a notification would be invisible)", () => {
 		const pi = makePi()
 		const ctx = makeCtx(false)
@@ -555,15 +467,6 @@ describe("handleRemoteFailure", () => {
 		expect(content).toContain("result unknown")
 		expect(content).toContain("Recovery failed: no final assistant message.")
 		expect(content).toContain("Ask the user how to proceed")
-	})
-
-	it("still resumes the ferment when no spawn context was captured", () => {
-		const pi = makePi()
-
-		handleRemoteFailure(pi, undefined, "ferment plan", { fermentId: "ferment-2" })
-
-		expect(mockApplyAndPersist).toHaveBeenCalledWith("ferment-2", { type: "resume" })
-		expect(pi.sendMessage).not.toHaveBeenCalled()
 	})
 
 	it("falls back to 'unknown error' when the record has no error message", () => {
@@ -589,7 +492,7 @@ describe("handleRemoteFailure", () => {
 		const pi = makePi()
 		const ctx = makeCtx(false)
 
-		handleRemoteFailure(pi, ctx, "ferment plan", { stoppedByUser: true, fermentId: "f-1" })
+		handleRemoteFailure(pi, ctx, "plan", { stoppedByUser: true })
 
 		const sendMock = pi.sendMessage as ReturnType<typeof vi.fn>
 		expect(sendMock).toHaveBeenCalledTimes(1)
@@ -598,8 +501,6 @@ describe("handleRemoteFailure", () => {
 		expect(content).toContain("stopped by the user")
 		expect(content).not.toContain("FAILED")
 		expect(content).not.toContain("Error:")
-		// The paused ferment is still resumed.
-		expect(mockApplyAndPersist).toHaveBeenCalledWith("f-1", { type: "resume" })
 	})
 })
 
@@ -635,7 +536,6 @@ describe("handleRemoteCompletion — PR intent", () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
 		streams.length = 0
-		mockApplyAndPersist.mockReturnValue({ ok: false })
 		mockResolveSandboxGitConnection.mockResolvedValue(CONNECTION)
 		mockCollectCompletionDiff.mockResolvedValue({ ...STAT })
 		mockPullBranchLocally.mockReturnValue({ kind: "pulled", action: "created" })
@@ -724,8 +624,8 @@ describe("handleRemoteCompletion — PR intent", () => {
 			"Pull the changes to my machine and finish",
 			"Done",
 		])
-		// Done is terminal: the session is retired — but no sync, no ferment
-		// completion, no result injection (the user accepted nothing).
+		// Done is terminal: the session is retired — but no sync or result
+		// injection (the user accepted nothing).
 		expect(runRsync).not.toHaveBeenCalled()
 		expect(pi.sendMessage).not.toHaveBeenCalled()
 		expect(pi.appendEntry).not.toHaveBeenCalled()
@@ -801,16 +701,18 @@ describe("handleRemoteCompletion — PR intent", () => {
 		mockCollectCompletionDiff.mockRejectedValueOnce(abort).mockResolvedValueOnce({ ...STAT })
 		const pi = makePi()
 		const ctx = makeCtx()
+		const warning = vi.spyOn(console, "warn").mockImplementation(() => {})
 		;(ctx.ui.select as ReturnType<typeof vi.fn>).mockResolvedValue("Done")
 
 		await handleRemoteCompletion(pi, ctx, "remote result", "plan", { remoteSession: REMOTE, gitWorkflow: GIT })
 
-		// Retry surfaced as an info line with the honest timeout wording --
-		// never Node's raw "The operation was aborted".
-		expect(ctx.ui.notify).toHaveBeenCalledWith(
+		// Retry logs the honest timeout wording without spending a conversation line.
+		expect(warning).toHaveBeenCalledWith("kimchi: diff collection stalled (connection timed out) — retrying once…")
+		expect(ctx.ui.notify).not.toHaveBeenCalledWith(
 			"Diff collection stalled (connection timed out) — retrying once…",
 			"info",
 		)
+		warning.mockRestore()
 		// The retry landed in the PR dropdown, not the degraded menu.
 		const [, options] = (ctx.ui.select as ReturnType<typeof vi.fn>).mock.calls[0] as [string, string[]]
 		expect(options).toContain("Push remote changes, pull and continue locally")
@@ -878,7 +780,7 @@ describe("handleRemoteCompletion — PR intent", () => {
 		expect(options).toContain("Push remote changes, pull and continue locally")
 	})
 
-	it("syncs from the PR menu: rsync + ferment completion + PR-flavoured inject", async () => {
+	it("syncs from the PR menu: rsync + PR-flavoured inject", async () => {
 		vi.mocked(authenticateWorkspace).mockResolvedValue({
 			connectToken: "fresh-token",
 			expiresAt: "",
@@ -886,7 +788,6 @@ describe("handleRemoteCompletion — PR intent", () => {
 			host: "worker.example.com",
 		})
 		vi.mocked(runRsync).mockResolvedValue({ fileCount: 1, totalBytes: 10, durationMs: 5 })
-		mockApplyAndPersist.mockReturnValue({ ok: true, ferment: { id: "f-1", phases: [] } })
 		const pi = makePi()
 		const ctx = makeCtx()
 		;(ctx.ui.select as ReturnType<typeof vi.fn>).mockResolvedValue("Pull the changes to my machine and finish")
@@ -894,15 +795,9 @@ describe("handleRemoteCompletion — PR intent", () => {
 		await handleRemoteCompletion(pi, ctx, "remote result", "plan", {
 			remoteSession: REMOTE,
 			gitWorkflow: GIT,
-			fermentId: "f-1",
 		})
 
 		expect(runRsync).toHaveBeenCalledWith(expect.objectContaining({ localPath: "/repo/kimchi", direction: "down" }))
-		expect(mockApplyAndPersist).toHaveBeenCalledWith("f-1", { type: "resume" })
-		expect(mockApplyAndPersist).toHaveBeenCalledWith("f-1", {
-			type: "complete_ferment",
-			finalSummary: "Executed in cloud sandbox",
-		})
 		const msg = (pi.sendMessage as ReturnType<typeof vi.fn>).mock.calls[0][0]
 		const content = typeof msg.content === "string" ? msg.content : String(msg.content)
 		expect(content).toContain("reviewed the remote PR diff and then synced")
@@ -916,13 +811,11 @@ describe("handleRemoteCompletion — PR intent", () => {
 		await handleRemoteCompletion(pi, ctx, "remote result", "plan", {
 			remoteSession: REMOTE,
 			gitWorkflow: GIT,
-			fermentId: "f-1",
 		})
 
 		expect(pi.sendMessage).not.toHaveBeenCalled()
 		expect(pi.appendEntry).not.toHaveBeenCalled()
 		expect(runRsync).not.toHaveBeenCalled()
-		expect(mockApplyAndPersist).not.toHaveBeenCalled()
 	})
 
 	it("Request changes dispatches a same-session continuation with the feedback; the session is not deleted", async () => {
@@ -943,7 +836,6 @@ describe("handleRemoteCompletion — PR intent", () => {
 			acpSessionId: "acp-9",
 			gitWorkflow: GIT,
 			origin: "plan",
-			fermentId: undefined,
 		})
 		expect(mockDeleteRemoteSession).not.toHaveBeenCalled()
 		expect(runRsync).not.toHaveBeenCalled()
@@ -981,6 +873,7 @@ describe("handleRemoteCompletion — PR intent", () => {
 
 		expect(mockContinueCloudAgent).not.toHaveBeenCalled()
 		expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("ACP session id was not captured"), "error")
+		expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("use /remote-workspaces."), "error")
 	})
 
 	it("a successful pull deletes the kept session; a failed pull keeps it", async () => {
@@ -1011,6 +904,51 @@ describe("handleRemoteCompletion — PR intent", () => {
 
 		await handleRemoteCompletion(pi2, ctx2, "remote result", "plan", { remoteSession: REMOTE, gitWorkflow: GIT })
 		expect(mockDeleteRemoteSession).not.toHaveBeenCalled()
+	})
+
+	it.each([
+		{ choice: "Pull the changes to my machine and finish", sync: true },
+		{ choice: "Done", sync: false },
+	])("logs remote deletion failure without notifying ($choice)", async ({ choice, sync }) => {
+		if (sync) {
+			vi.mocked(authenticateWorkspace).mockResolvedValue({
+				connectToken: "fresh-token",
+				expiresAt: "",
+				wsUrl: "wss://worker.example.com",
+				host: "worker.example.com",
+			})
+			vi.mocked(runRsync).mockResolvedValue({ fileCount: 1, totalBytes: 10, durationMs: 5 })
+		}
+		mockDeleteRemoteSession.mockRejectedValueOnce(new Error("delete unavailable"))
+		const warning = vi.spyOn(console, "warn").mockImplementation(() => {})
+		const pi = makePi()
+		const ctx = makeCtx()
+		vi.mocked(ctx.ui.select).mockResolvedValue(choice)
+
+		await handleRemoteCompletion(pi, ctx, "remote result", "plan", { remoteSession: REMOTE, gitWorkflow: GIT })
+
+		expect(ctx.ui.notify).not.toHaveBeenCalledWith(
+			expect.stringContaining("remote session could not be deleted"),
+			"warning",
+		)
+		expect(warning).toHaveBeenCalledWith("kimchi: remote session could not be deleted: delete unavailable")
+		warning.mockRestore()
+	})
+
+	it("honestly reports Done when the remote session cannot be deleted", async () => {
+		mockDeleteRemoteSession.mockRejectedValueOnce(new Error("delete unavailable"))
+		vi.spyOn(console, "warn").mockImplementation(() => {})
+		const pi = makePi()
+		const ctx = makeCtx()
+		vi.mocked(ctx.ui.select).mockResolvedValue("Done")
+
+		await handleRemoteCompletion(pi, ctx, "remote result", "plan", { remoteSession: REMOTE, gitWorkflow: GIT })
+
+		expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("was deleted"), "info")
+		expect(ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(
+			"Done. The remote session could not be deleted; it expires on its own. Unpushed work on kimchi/fix-login is discarded when the workspace expires.",
+			"info",
+		)
 	})
 
 	it("declining push consent invokes neither the sandbox push nor the local fallback", async () => {
@@ -1146,7 +1084,6 @@ describe("handleRemoteCompletion — PR intent", () => {
 		})
 		mockPushBranchRemotely.mockResolvedValue({ ok: true })
 		mockPullBranchLocally.mockReturnValue({ kind: "pulled", action: "created" })
-		mockApplyAndPersist.mockReturnValue({ ok: true, ferment: { id: "f-1", phases: [] } })
 		const pi = makePi()
 		const ctx = makeCtx()
 		;(ctx.ui.select as ReturnType<typeof vi.fn>)
@@ -1158,7 +1095,6 @@ describe("handleRemoteCompletion — PR intent", () => {
 			remoteSession: REMOTE,
 			acpSessionId: "acp-X",
 			gitWorkflow: GIT,
-			fermentId: "f-1",
 		})
 
 		// The persisted patch is handed to plannotator's static-patch review.
@@ -1176,13 +1112,12 @@ describe("handleRemoteCompletion — PR intent", () => {
 		])
 		expect(mockPushBranchRemotely).toHaveBeenCalled()
 		expect(mockPullBranchLocally).toHaveBeenCalledWith(expect.objectContaining({ branch: "kimchi/fix-login" }))
-		// Terminal cleanup: kept session deleted, ferment completed, result injected.
+		// Terminal cleanup: kept session deleted and result injected.
 		expect(mockDeleteRemoteSession).toHaveBeenCalledWith(
 			REMOTE,
 			expect.objectContaining({ token: "fake-key" }),
 			expect.objectContaining({ endpoint: undefined }),
 		)
-		expect(mockApplyAndPersist).toHaveBeenCalledWith("f-1", expect.objectContaining({ type: "complete_ferment" }))
 		expect(pi.sendMessage).toHaveBeenCalledTimes(1)
 	})
 
@@ -1404,7 +1339,6 @@ describe("handleRemoteCompletion — PR intent", () => {
 				}),
 		)
 		mockPushBranchRemotely.mockResolvedValue({ ok: true })
-		mockApplyAndPersist.mockReturnValue({ ok: true, ferment: { id: "f-1", phases: [] } })
 		const pi = makePi()
 		const ctx = makeCtx()
 		const select = ctx.ui.select as ReturnType<typeof vi.fn>
@@ -1424,7 +1358,6 @@ describe("handleRemoteCompletion — PR intent", () => {
 			remoteSession: REMOTE,
 			acpSessionId: "acp-X",
 			gitWorkflow: GIT,
-			fermentId: "f-1",
 		})
 		// The menu re-opened once the review grace elapsed (real 3s: the
 		// grace → open menu → abort sequence is exactly what this test
@@ -1495,7 +1428,6 @@ describe("handleRemoteCompletion — PR intent", () => {
 			remoteSession: REMOTE,
 			acpSessionId: "acp-9",
 			gitWorkflow: GIT,
-			fermentId: "f-1",
 		})
 
 		// Three-way consent gate: push, custom steer, or Cancel.
@@ -1507,7 +1439,7 @@ describe("handleRemoteCompletion — PR intent", () => {
 			"Cancel",
 		])
 		// The kept-alive session is steered with the exact input text; NOTHING
-		// was pushed and the ferment was NOT completed (the background
+		// was pushed and no result was injected (the background
 		// continuation owns the next completion menu).
 		expect(mockContinueCloudAgent).toHaveBeenCalledTimes(1)
 		expect(mockContinueCloudAgent).toHaveBeenCalledWith(pi, ctx, "Add a retry delay before redirecting", {
@@ -1515,11 +1447,9 @@ describe("handleRemoteCompletion — PR intent", () => {
 			acpSessionId: "acp-9",
 			gitWorkflow: GIT,
 			origin: "plan",
-			fermentId: "f-1",
 		})
 		expect(mockPushBranchRemotely).not.toHaveBeenCalled()
 		expect(mockPullBranchLocally).not.toHaveBeenCalled()
-		expect(mockApplyAndPersist).not.toHaveBeenCalled()
 		expect(pi.sendMessage).not.toHaveBeenCalled()
 	})
 
@@ -1645,6 +1575,45 @@ describe("handleRemoteCompletion — PR intent", () => {
 			"info",
 		)
 		expect(mockDeleteRemoteSession).toHaveBeenCalledTimes(1)
+	})
+
+	it("reports a failed local fallback push once, without a doubled period", async () => {
+		mockStreamRemotePatch.mockImplementation((opts: { onChunk: (v: 1, chunk: string) => void }) => {
+			opts.onChunk(1, "diff --git a/a.ts b/a.ts\n+x\n")
+			return { cancel: vi.fn(), promise: Promise.resolve({ bytesAppended: 25, cancelled: false }) }
+		})
+		mockPushBranchRemotely.mockResolvedValue({
+			ok: false,
+			failure: { kind: "auth", reason: "The sandbox's git credential could not push (read-only or missing)." },
+		})
+		mockPushViaLocalFallback.mockResolvedValue({
+			ok: false,
+			failure: {
+				kind: "auth",
+				reason: "Git could not authenticate with your local credentials. Load the key and retry.",
+			},
+		})
+		const pi = makePi()
+		const ctx = makeCtx()
+		const select = ctx.ui.select as ReturnType<typeof vi.fn>
+		select
+			.mockResolvedValueOnce("Push remote changes, pull and continue locally")
+			.mockResolvedValueOnce("Push kimchi/fix-login to origin and pull it locally")
+			.mockResolvedValueOnce("Push with my local credentials instead")
+			// Dismissed — the failed fallback terminates nothing.
+			.mockResolvedValueOnce(undefined)
+
+		await handleRemoteCompletion(pi, ctx, "remote result", "plan", {
+			remoteSession: REMOTE,
+			acpSessionId: "acp-9",
+			gitWorkflow: GIT,
+		})
+
+		expect(ctx.ui.notify).toHaveBeenCalledWith(
+			"Local fallback push also failed (auth): Git could not authenticate with your local credentials. Load the key and retry. Nothing was pushed — the branch stays on the sandbox.",
+			"error",
+		)
+		expect(mockDeleteRemoteSession).not.toHaveBeenCalled()
 	})
 
 	it("declining the fallback offer pushes nothing and keeps the branch on the sandbox", async () => {

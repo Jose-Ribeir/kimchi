@@ -38,7 +38,6 @@ import { testTheme } from "./__mocks__/theme.js"
 import { createWorkScopeSnapshot } from "./__mocks__/work-scope.js"
 import { savedWorkSummary } from "./__mocks__/work-summary.js"
 import requestTimingExtension from "./request-timing.js"
-import { copySessionFileAndAddHandoffNote, removeTempDir } from "./teleport/provisioning/handoff-note.js"
 import * as billingSource from "./work-attribution/billing-source.js"
 import { createWorkCommitTrackingOperations } from "./work-attribution/commits.js"
 import * as continuation from "./work-attribution/continuation.js"
@@ -1408,37 +1407,46 @@ describe("local work attribution", () => {
 		const source = join(dir, "local-session.jsonl")
 		const text = `${[local.getHeader(), ...local.getEntries()].map((entry) => JSON.stringify(entry)).join("\n")}\n`
 		writeFileSync(source, text)
-		const copy = copySessionFileAndAddHandoffNote(source, "[Teleport] Moved to a fresh sandbox.")
-		if (!copy) throw new Error("Expected annotated session copy")
-		try {
-			const sessionManager = SessionManager.open(copy)
-			const ctx = { ...createContext({ cwd: join(dir, "sandbox") }), sessionManager }
-			const api = createExtensionApi()
-			api.appendEntry.mockImplementation((type, data) => sessionManager.appendCustomEntry(type, data))
-			createWorkAttributionExtension()(api.api)
-			await api.getHandler<SessionStartEvent>("session_start")({ type: "session_start", reason: "resume" }, ctx)
-			expect(getWorkId(ctx)).toBe(original)
-			expect(scope.readWorkScope(original)).toBeUndefined()
-			await api.getHandler<InputEvent>("input")(
-				{ type: "input", source: "interactive", text: "Continue implementing the change" },
-				ctx,
-			)
-			const current = recordProviderRequest(ctx, ctx.model)
-			const request = records().find((row) => row.type === "request" && row.requestId === current.requestId)
-			// Conversation transfer does not carry the original scope or request ledger.
-			if (explicit) {
-				expect(current.workId).toBe(original)
-				expect(request.scope).toBeNull()
-			} else {
-				expect(current.workId).not.toBe(original)
-				expect(request.scope).toEqual(captured.scope)
-			}
-			expect(records().some((row) => row.type === "request" && row.requestId === oldRequest)).toBe(false)
-			expect(readFileSync(source, "utf8")).toBe(text)
-			await api.getHandler<SessionShutdownEvent>("session_shutdown")({ type: "session_shutdown", reason: "quit" }, ctx)
-		} finally {
-			removeTempDir(dirname(copy))
+		// A moved conversation is a copy of the session file with one extra user note.
+		const note = {
+			type: "message",
+			id: randomUUID(),
+			parentId: local.getEntries().at(-1)?.id ?? null,
+			timestamp: new Date(2).toISOString(),
+			message: {
+				role: "user",
+				content: [{ type: "text", text: "[Teleport] Moved to a fresh sandbox." }],
+				timestamp: 2,
+			},
 		}
+		const copy = join(dir, "copy", "local-session.jsonl")
+		mkdirSync(dirname(copy), { recursive: true })
+		writeFileSync(copy, `${text}${JSON.stringify(note)}\n`)
+		const sessionManager = SessionManager.open(copy)
+		const ctx = { ...createContext({ cwd: join(dir, "sandbox") }), sessionManager }
+		const api = createExtensionApi()
+		api.appendEntry.mockImplementation((type, data) => sessionManager.appendCustomEntry(type, data))
+		createWorkAttributionExtension()(api.api)
+		await api.getHandler<SessionStartEvent>("session_start")({ type: "session_start", reason: "resume" }, ctx)
+		expect(getWorkId(ctx)).toBe(original)
+		expect(scope.readWorkScope(original)).toBeUndefined()
+		await api.getHandler<InputEvent>("input")(
+			{ type: "input", source: "interactive", text: "Continue implementing the change" },
+			ctx,
+		)
+		const current = recordProviderRequest(ctx, ctx.model)
+		const request = records().find((row) => row.type === "request" && row.requestId === current.requestId)
+		// Conversation transfer does not carry the original scope or request ledger.
+		if (explicit) {
+			expect(current.workId).toBe(original)
+			expect(request.scope).toBeNull()
+		} else {
+			expect(current.workId).not.toBe(original)
+			expect(request.scope).toEqual(captured.scope)
+		}
+		expect(records().some((row) => row.type === "request" && row.requestId === oldRequest)).toBe(false)
+		expect(readFileSync(source, "utf8")).toBe(text)
+		await api.getHandler<SessionShutdownEvent>("session_shutdown")({ type: "session_shutdown", reason: "quit" }, ctx)
 	})
 
 	it("ignores malformed copied work metadata and lets the session's ledger win", async () => {
@@ -1495,6 +1503,17 @@ describe("local work attribution", () => {
 		expect(vi.mocked(ctx.ui.notify).mock.lastCall?.[0]).toMatch(/^Work ID: /)
 		expect(getWorkId(ctx)).not.toBe(workId)
 	})
+	it("keeps /work panel failures visible to the user", async () => {
+		const custom = vi.fn().mockRejectedValue(new Error("panel failed"))
+		const ctx = { ...createCommandContext(), ...createContext({ cwd: dir, ui: { custom } }) }
+		const mock = createExtensionApi()
+		createWorkAttributionExtension()(mock.api)
+
+		await mock.getRegisteredCommand("work").handler("", ctx)
+
+		expect(ctx.ui.notify).toHaveBeenCalledWith("Work attribution unavailable: panel failed", "warning")
+	})
+
 	it("persists plan identity and explicitly continues it in another session", async () => {
 		const parent = createContext({ cwd: dir })
 		const workId = getWorkId(parent)
@@ -1609,14 +1628,16 @@ describe("local work attribution", () => {
 			expect.objectContaining({ requestId: request.requestId, workId: request.workId }),
 		])
 	})
-	it("warns visibly when local persistence fails and never exposes a false request ID", async () => {
+	it("logs local persistence failure without exposing a false request ID or notifying", async () => {
 		failPersistence()
+		const warning = vi.spyOn(console, "warn").mockImplementation(() => {})
 		const ctx = createContext({ cwd: dir })
 		const mock = createExtensionApi()
 		createWorkAttributionExtension()(mock.api)
 		const event: BeforeProviderHeadersEvent = { type: "before_provider_headers", headers: {} }
 		await mock.getHandler<BeforeProviderHeadersEvent>("before_provider_headers")(event, ctx)
-		expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("Work attribution unavailable"), "warning")
+		expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("Work attribution unavailable"), "warning")
+		expect(warning).toHaveBeenCalledWith(expect.stringContaining("kimchi: work attribution unavailable:"))
 		expect(event.headers["X-Request-Id"]).toBeUndefined()
 	})
 	it("keeps new request rows readable after a process left a partial tail", () => {
@@ -1696,6 +1717,35 @@ describe("issue selection", () => {
 		prepareProviderRequest(wire, "", { bodyTags: [] })
 		expect(records().find((row) => row.type === "request" && row.requestId === wire.get("x-request-id"))).toMatchObject(
 			{ parentRequestId: nextInput.requestId, issue: { key: "ABC-2", revision: 2 } },
+		)
+	})
+
+	it("warns before work details when reconciliation is stale", async () => {
+		const ctx = { ...createCommandContext(), ...createContext({ cwd: dir, mode: "rpc" }) }
+		const mock = createExtensionApi()
+		createWorkAttributionExtension()(mock.api)
+		vi.spyOn(supervisor, "reconciliationStartedAt").mockReturnValue(Date.now() - 181_000)
+
+		await mock.getRegisteredCommand("work").handler("", ctx)
+
+		const notification = vi.mocked(ctx.ui.notify).mock.lastCall
+		expect(notification?.[1]).toBe("warning")
+		expect(notification?.[0]).toMatch(
+			/^Work and PR data may be out of date: no reconciliation pass has finished for 3 minutes\.\nWork ID: /,
+		)
+	})
+
+	it("warns before opening the work browser when reconciliation is stale", async () => {
+		const ctx = { ...createCommandContext(), ...createContext({ cwd: dir, mode: "tui" }) }
+		const mock = createExtensionApi()
+		createWorkAttributionExtension()(mock.api)
+		vi.spyOn(supervisor, "reconciliationStartedAt").mockReturnValue(Date.now() - 181_000)
+
+		await mock.getRegisteredCommand("work").handler("", ctx)
+
+		expect(ctx.ui.notify).toHaveBeenCalledWith(
+			"Work and PR data may be out of date: no reconciliation pass has finished for 3 minutes.",
+			"warning",
 		)
 	})
 

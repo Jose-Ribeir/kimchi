@@ -59,6 +59,22 @@ export type SessionRecord = {
 	// its cwd private, but the ACP server needs it to resolve relative tool
 	// paths (pre-write reads for per-turn diffs).
 	cwd: string
+	/**
+	 * Whether this live record accepted a `_kimchi.dev/set_project_trust`
+	 * decision (surfaced on the wire as `hasSessionDecision`). Deliberately
+	 * not persisted: new and loaded records start without a session decision.
+	 */
+	hasSessionDecision: boolean
+	/**
+	 * Credential epoch this session's runtime auth snapshot belongs to.
+	 * Captured at newSession/loadSession time. A credential mutation (browser
+	 * login, settled-SSO login — later, logout) that completes without
+	 * successfully refreshing this session's ModelRuntime leaves the stamp
+	 * stale, so the prompt preflight rejects the session through the
+	 * auth-required path instead of submitting provider work with a
+	 * pre-mutation credential snapshot.
+	 */
+	credentialEpoch: number
 	turn?: TurnContext
 	/**
 	 * Bookkeeping for an UNSOLICITED run — an agent run no prompt owns (a
@@ -88,6 +104,8 @@ export type SessionRecord = {
 	 * cancelled prompt resolves "cancelled" instead of starting its turn.
 	 */
 	pendingPrompts?: Set<PendingPrompt>
+	/** Manual compaction admitted by ACP, including before Pi sets isCompacting. */
+	manualCompaction?: boolean
 	/** Tracks the ordinary turn an extension command queued inside the running prompt. */
 	commandTurn?: CommandTurnTracker
 	/**
@@ -210,6 +228,8 @@ export type SessionRecord = {
 	skillCommands: Map<string, AcpSkillInfo>
 	/** Mirrors this session's Todo store writes to ACP `plan` updates. */
 	planTracker?: AcpPlanTracker
+	/** ACP compaction currently in flight; persisted lifecycle rows make the ID replay-stable. */
+	activeCompactionId?: string
 
 	/** Present only for announced child routes; keeps root run boundaries out of child streams. */
 	subagentParentSessionId?: string
@@ -230,6 +250,8 @@ export function createProjectionSessionRecord(
 		thinkingLevelByModel: new Map(),
 		unsubscribe: () => {},
 		cwd,
+		hasSessionDecision: false,
+		credentialEpoch: 0,
 		childToolIdHistory,
 		nextBlockId: 0,
 		contentIndexToBlockId: new Map(),

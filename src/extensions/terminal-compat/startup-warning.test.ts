@@ -1,37 +1,17 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { dirname, resolve } from "node:path"
-import { fileURLToPath } from "node:url"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-const __filename = fileURLToPath(import.meta.url)
-const __dirname = dirname(__filename)
-const testDir = resolve(__dirname, "../../.test-startup-warning-fixture")
-
-function rmrf(path: string): void {
-	try {
-		if (!existsSync(path)) return
-		const stat = require("node:fs").statSync(path)
-		if (stat.isDirectory()) {
-			for (const entry of require("node:fs").readdirSync(path)) {
-				rmrf(resolve(path, entry))
-			}
-			rmSync(path, { recursive: true })
-		} else {
-			rmSync(path)
-		}
-	} catch {
-		// ignore errors during cleanup
-	}
-}
+let testDir: string
 
 beforeEach(() => {
-	rmrf(testDir)
-	mkdirSync(testDir, { recursive: true })
+	testDir = mkdtempSync(join(tmpdir(), "kimchi-startup-warning-fixture-"))
 	vi.resetModules()
 })
 
 afterEach(() => {
-	rmrf(testDir)
+	rmSync(testDir, { recursive: true, force: true })
 })
 
 describe("emitTerminalCompatWarning", () => {
@@ -260,5 +240,92 @@ describe("emitTerminalCompatWarning", () => {
 			}
 			Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true })
 		}
+	})
+})
+
+describe("emitTerminalCompatWarning inside kimchi's own tmux", () => {
+	const TMUX_VALUE = "/tmp/tmux-1000/kimchi,1234,0"
+
+	async function runWithKittySupport(kitty: boolean | undefined): Promise<string[]> {
+		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true })
+		const warnings: string[] = []
+		vi.spyOn(console, "warn").mockImplementation((msg: string) => {
+			warnings.push(msg)
+		})
+		vi.spyOn(await import("./keyboard-capability.js"), "getKittyKeyboardSupport").mockReturnValue(kitty)
+		const { emitTerminalCompatWarning } = await import("./startup-warning.js")
+		emitTerminalCompatWarning(testDir)
+		return warnings
+	}
+
+	afterEach(() => {
+		vi.unstubAllEnvs()
+		vi.restoreAllMocks()
+		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true })
+	})
+
+	it("prints neither warning when KIMCHI_TMUX=1", async () => {
+		vi.stubEnv("TMUX", TMUX_VALUE)
+		vi.stubEnv("KIMCHI_TMUX", "1")
+
+		const warnings = await runWithKittySupport(false)
+
+		expect(warnings).toEqual([])
+	})
+
+	it("does not record a shown date when KIMCHI_TMUX=1", async () => {
+		vi.stubEnv("TMUX", TMUX_VALUE)
+		vi.stubEnv("KIMCHI_TMUX", "1")
+
+		await runWithKittySupport(false)
+
+		expect(existsSync(resolve(testDir, "settings.json"))).toBe(false)
+	})
+
+	it("prints the tmux warning as today when KIMCHI_TMUX is unset", async () => {
+		vi.stubEnv("TMUX", TMUX_VALUE)
+		vi.stubEnv("KIMCHI_TMUX", undefined)
+
+		const warnings = await runWithKittySupport(undefined)
+
+		expect(warnings).toHaveLength(1)
+		expect(warnings[0]).toContain("Shift+Enter may not work in tmux")
+		expect(warnings[0]).toContain("~/.tmux.conf")
+	})
+
+	it("treats KIMCHI_TMUX=0 like unset and prints both warnings", async () => {
+		vi.stubEnv("TMUX", TMUX_VALUE)
+		vi.stubEnv("KIMCHI_TMUX", "0")
+
+		const warnings = await runWithKittySupport(false)
+
+		expect(warnings).toHaveLength(2)
+		expect(warnings[0]).toContain("Shift+Enter may not work in tmux")
+		expect(warnings[1]).toContain("does not send modifier keys")
+	})
+
+	it("treats an empty KIMCHI_TMUX like unset", async () => {
+		vi.stubEnv("TMUX", TMUX_VALUE)
+		vi.stubEnv("KIMCHI_TMUX", "")
+
+		const warnings = await runWithKittySupport(undefined)
+
+		expect(warnings).toHaveLength(1)
+		expect(warnings[0]).toContain("Shift+Enter may not work in tmux")
+	})
+
+	it("stays silent without a TTY whatever KIMCHI_TMUX says", async () => {
+		vi.stubEnv("TMUX", TMUX_VALUE)
+		vi.stubEnv("KIMCHI_TMUX", "0")
+		const warnings: string[] = []
+		vi.spyOn(console, "warn").mockImplementation((msg: string) => {
+			warnings.push(msg)
+		})
+		Object.defineProperty(process.stdin, "isTTY", { value: false, configurable: true })
+
+		const { emitTerminalCompatWarning } = await import("./startup-warning.js")
+		emitTerminalCompatWarning(testDir)
+
+		expect(warnings).toEqual([])
 	})
 })

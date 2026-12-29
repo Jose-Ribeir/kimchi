@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { authenticateWorkspace, authenticateWorkspaceProbe } from "./auth.js"
+import { authenticateWorkspace, authenticateWorkspaceProbe, createOrUpdateWorkspace } from "./auth.js"
 import { RemoteAuthError, RemoteNetworkError, RemoteQuotaError } from "./types.js"
 
 const BASE = "https://api.example.com"
@@ -393,6 +393,110 @@ describe("authenticateWorkspace", () => {
 		expect(mockFetch.mock.calls[2][0]).toContain(":resume")
 	})
 
+	// Verify, create, the given resume reply, then a token exchange that only runs if resume is accepted.
+	function mockFlowWithResumeReply(status: number, body: string) {
+		return vi
+			.fn()
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ organizationId: "org-1", userId: "user-1" }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				}),
+			)
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ uri: "wss://h.example.com" }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				}),
+			)
+			.mockResolvedValueOnce(new Response(body, { status }))
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ token: "jwt-tok", expireTime: "2026-01-01T00:00:00Z" }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				}),
+			)
+	}
+
+	it("treats resume's 400 'already running' reply (control-plane 409 relayed by KAP) as success (regression)", async () => {
+		// KAP's stored status was stale, so it asked the control plane, which refused with 409.
+		const mockFetch = mockFlowWithResumeReply(
+			400,
+			'{"message":"resume workspace: controlplane: controlplane: http 409 (conflict): workspace is already running","fieldViolations":[]}',
+		)
+
+		const result = await authenticateWorkspace("ws-1", KEY, "desc", { endpoint: BASE, fetch: mockFetch })
+		expect(result.connectToken).toBe("jwt-tok")
+		expect(mockFetch).toHaveBeenCalledTimes(4)
+		expect(mockFetch.mock.calls[2][0]).toContain(":resume")
+		expect(mockFetch.mock.calls[3][0]).not.toContain(":resume")
+	})
+
+	it("treats resume's direct 409 'already running' reply as success", async () => {
+		const mockFetch = mockFlowWithResumeReply(409, JSON.stringify({ message: "workspace is already running" }))
+
+		const result = await authenticateWorkspace("ws-1", KEY, "desc", { endpoint: BASE, fetch: mockFetch })
+		expect(result.connectToken).toBe("jwt-tok")
+		expect(mockFetch).toHaveBeenCalledTimes(4)
+	})
+
+	it("still fails a resume 409 whose body does not say the workspace runs", async () => {
+		const mockFetch = mockFlowWithResumeReply(409, JSON.stringify({ message: "resume workspace: conflict" }))
+
+		const err = await authenticateWorkspace("ws-1", KEY, "desc", { endpoint: BASE, fetch: mockFetch }).then(
+			(result) => {
+				expect.unreachable(`expected conflict failure, got credentials ${JSON.stringify(result)}`)
+			},
+			(e: unknown) => e,
+		)
+		expect(err).toBeInstanceOf(RemoteAuthError)
+		expect(err).toMatchObject({ statusCode: 409 })
+		expect(mockFetch).toHaveBeenCalledTimes(3)
+	})
+
+	it("still fails a resume 5xx even when its body says 'already running'", async () => {
+		// Resume is the only way out of hibernation, so a server error must surface.
+		const mockFetch = mockFlowWithResumeReply(503, JSON.stringify({ message: "workspace is already running" }))
+
+		await expect(
+			authenticateWorkspace("ws-1", KEY, "desc", { endpoint: BASE, fetch: mockFetch }),
+		).rejects.toBeInstanceOf(RemoteNetworkError)
+		expect(mockFetch).toHaveBeenCalledTimes(3)
+	})
+
+	it("keeps a resume 429 a quota error even when its body says 'already running'", async () => {
+		const mockFetch = mockFlowWithResumeReply(
+			429,
+			JSON.stringify({ message: "quota exceeded: maximum number of workspaces already running" }),
+		)
+
+		const err = await authenticateWorkspace("ws-1", KEY, "desc", { endpoint: BASE, fetch: mockFetch }).then(
+			(result) => {
+				expect.unreachable(`expected quota failure, got credentials ${JSON.stringify(result)}`)
+			},
+			(e: unknown) => e,
+		)
+		expect(err).toBeInstanceOf(RemoteQuotaError)
+		expect(mockFetch).toHaveBeenCalledTimes(3)
+	})
+
+	it("accepts a plain-text 400 resume reply that says 'already running'", async () => {
+		const mockFetch = mockFlowWithResumeReply(400, "workspace is already running")
+
+		const result = await authenticateWorkspace("ws-1", KEY, "desc", { endpoint: BASE, fetch: mockFetch })
+		expect(result.connectToken).toBe("jwt-tok")
+		expect(mockFetch).toHaveBeenCalledTimes(4)
+	})
+
+	it("fails a resume 400 with an empty body", async () => {
+		const mockFetch = mockFlowWithResumeReply(400, "")
+
+		await expect(
+			authenticateWorkspace("ws-1", KEY, "desc", { endpoint: BASE, fetch: mockFetch }),
+		).rejects.toBeInstanceOf(RemoteNetworkError)
+		expect(mockFetch).toHaveBeenCalledTimes(3)
+	})
+
 	it.each([
 		[400, "resume workspace: sandbox creation disabled"],
 		[429, "quota exceeded: user CPU limit exceeded"],
@@ -592,5 +696,114 @@ describe("authenticateWorkspaceProbe", () => {
 			RemoteAuthError,
 		)
 		expect(mockFetch).toHaveBeenCalledTimes(2)
+	})
+
+	it.each([
+		{ step: "verify key", activeCall: 0 },
+		{ step: "get workspace", activeCall: 1 },
+		{ step: "exchange token", activeCall: 2 },
+	])("aborts the $step request and starts no later step", async ({ activeCall }) => {
+		const responses = [
+			Response.json({ organizationId: "org-1", userId: "user-1" }),
+			Response.json({ uri: "wss://h.example.com" }),
+			Response.json({ token: "jwt-probe", expireTime: "2026-01-01T00:00:00Z" }),
+		]
+		let fetchCount = 0
+		let activeSignal: AbortSignal | undefined
+		let rejectActive: (reason: unknown) => void = () => {}
+		let markActiveStarted: () => void = () => {}
+		const activeStarted = new Promise<void>((resolve) => {
+			markActiveStarted = resolve
+		})
+		const mockFetch = vi.fn<typeof globalThis.fetch>((_input, init) => {
+			const call = fetchCount++
+			if (call !== activeCall) return Promise.resolve(responses[call])
+			const signal = init?.signal ?? undefined
+			activeSignal = signal
+			markActiveStarted()
+			return new Promise<Response>((_resolve, reject) => {
+				rejectActive = reject
+				signal?.addEventListener("abort", () => reject(signal.reason), { once: true })
+			})
+		})
+		const controller = new AbortController()
+		const result = authenticateWorkspaceProbe("ws-1", KEY, {
+			endpoint: BASE,
+			fetch: mockFetch,
+			signal: controller.signal,
+		})
+		const outcome = result.catch((error: unknown) => error)
+		await activeStarted
+
+		controller.abort()
+		const activeRequestAborted = activeSignal?.aborted ?? false
+		if (!activeRequestAborted) rejectActive(new Error("test cleanup"))
+
+		expect(await outcome).toBeInstanceOf(RemoteNetworkError)
+		expect(activeRequestAborted).toBe(true)
+		expect(mockFetch).toHaveBeenCalledTimes(activeCall + 1)
+	})
+
+	it("starts no fetch for a pre-aborted signal", async () => {
+		const mockFetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({ organizationId: "org-1" }))
+		const controller = new AbortController()
+		controller.abort()
+
+		await authenticateWorkspaceProbe("ws-1", KEY, {
+			endpoint: BASE,
+			fetch: mockFetch,
+			signal: controller.signal,
+		}).catch(() => {})
+
+		expect(mockFetch).not.toHaveBeenCalled()
+	})
+})
+
+describe("createOrUpdateWorkspace secretMappings", () => {
+	async function putBody(options: Parameters<typeof createOrUpdateWorkspace>[4]): Promise<string> {
+		const fetch = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+			Response.json({ uri: "wss://h.example.com" }),
+		)
+		await createOrUpdateWorkspace("org-1", "ws-1", KEY, "desc", { endpoint: BASE, fetch, ...options })
+		return String(fetch.mock.calls[0]?.[1]?.body)
+	}
+
+	it("sends the selection under spec", async () => {
+		expect(JSON.parse(await putBody({ secretMappings: { NPM_TOKEN: "s-1" } }))).toEqual({
+			description: "desc",
+			options: {},
+			spec: { secretMappings: { NPM_TOKEN: "s-1" } },
+		})
+	})
+
+	it("sends the selection beside a template", async () => {
+		expect(JSON.parse(await putBody({ templateName: "python", secretMappings: { NPM_TOKEN: "s-1" } }))).toEqual({
+			description: "desc",
+			options: {},
+			spec: { secretMappings: { NPM_TOKEN: "s-1" } },
+			templateName: "python",
+		})
+	})
+
+	it("sends an empty selection, which means no credentials", async () => {
+		expect(JSON.parse(await putBody({ secretMappings: {} })).spec).toEqual({ secretMappings: {} })
+	})
+
+	it("leaves the body as it was without a selection", async () => {
+		expect(await putBody({})).toBe('{"description":"desc","options":{}}')
+		expect(await putBody({ templateName: "python" })).toBe(
+			'{"description":"desc","options":{},"templateName":"python"}',
+		)
+	})
+
+	it("merges the selection into a full spec", async () => {
+		const body = JSON.parse(await putBody({ spec: { resources: { cpu: "2" } }, secretMappings: { A: "s-1" } }))
+		expect(body.spec).toEqual({ resources: { cpu: "2" }, secretMappings: { A: "s-1" } })
+	})
+
+	it("still refuses a template with a full spec", async () => {
+		await expect(
+			putBody({ templateName: "python", spec: { resources: { cpu: "2" } }, secretMappings: { A: "s-1" } }),
+		).rejects.toThrow(/mutually exclusive/)
 	})
 })

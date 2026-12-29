@@ -6,12 +6,13 @@ import type { WorkspaceCredentials } from "../../../sandbox/cloud/types.js"
 import { rsyncInstallHint, whichRsync } from "../preflight/rsync.js"
 import { SANDBOX_HOME, SANDBOX_USER } from "../provisioning/constants.js"
 import { provisionHarnessConfig } from "../provisioning/harness-config.js"
+import { formatLocalPackagesWarning } from "../provisioning/local-packages.js"
 import { formatRsyncFailure, runRsync } from "../provisioning/rsync-runner.js"
 import type { TeleportContext } from "../types.js"
 import { formatBytes } from "../ui/format-bytes.js"
 import { SyncProgressRow } from "../ui/sync-progress-row.js"
 import { parseSyncArgs, type SyncArgs } from "./args.js"
-import { authFailureMessage, info, refuse } from "./errors.js"
+import { authFailureMessage, info, refuse, warn } from "./errors.js"
 import { resolveWorkspaceRef } from "./workspace-ref.js"
 
 export async function runSync(rawArgs: string, ctx: TeleportContext): Promise<void> {
@@ -21,15 +22,7 @@ export async function runSync(rawArgs: string, ctx: TeleportContext): Promise<vo
 	} catch (err) {
 		refuse(ctx, err instanceof Error ? err.message : String(err))
 	}
-	return runSyncArgs(args as SyncArgs, ctx)
-}
 
-/**
- * `/sync` with pre-parsed arguments. Lets interactive callers (e.g. the
- * remote-sessions `s` hotkey) pass paths containing spaces without going
- * through the whitespace tokenizing parser.
- */
-export async function runSyncArgs(args: SyncArgs, ctx: TeleportContext): Promise<void> {
 	if (!ctx.credentials.token) {
 		refuse(ctx, "No credentials configured. Run `kimchi` and sign in (API key or SSO).")
 	}
@@ -44,7 +37,7 @@ export async function runSyncArgs(args: SyncArgs, ctx: TeleportContext): Promise
 		const workspace = await resolveWorkspaceRef(ctx, args.workspace, {
 			onEmpty: {
 				kind: "refuse",
-				message: `No workspace matching "${args.workspace}". Try /remote-sessions to see the available ones.`,
+				message: `No workspace matching "${args.workspace}". Try /remote-workspaces to see the available ones.`,
 			},
 		})
 
@@ -107,8 +100,12 @@ export async function runSyncArgs(args: SyncArgs, ctx: TeleportContext): Promise
 				credentials: ctx.credentials,
 				signal: ctx.signal,
 			})
+			if (ctx.signal?.aborted) return
 			if (!configResult.ok) {
 				refuse(ctx, `Could not sync harness config: ${configResult.error}`)
+			}
+			if (configResult.omittedLocalPackages?.length) {
+				warn(ctx, formatLocalPackagesWarning(configResult.omittedLocalPackages))
 			}
 		}
 	} finally {

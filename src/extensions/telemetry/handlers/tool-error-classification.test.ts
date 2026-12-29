@@ -7,21 +7,17 @@
  * produce. When a producer's wording changes, the fixture goes stale and
  * this suite fails — update the fixture together with the pattern.
  *
- * Producer-contract coverage: where a gate message is produced by an
- * exported pure function (ferment FSM), the test calls the real producer
- * instead of a copied literal, so wording changes are caught without a
- * second hand-written string. Producers whose message builders are not
- * exported (todo check-in gate, permissions plan-mode gate) are covered by
- * fixtures only — a documented residual drift risk.
+ * Producers whose message builders are not exported are covered by these
+ * fixtures; direct tests cover their explicit contracts separately.
  */
 
 import { parseCodemodeSource } from "@earendil-works/pi-codemode"
 import { describe, expect, it } from "vitest"
-import { type FermentFsmContext, FSM_STATES, transition } from "../../../ferment/fsm.js"
 import { SAFETY_LIMIT_REASON, USER_STOP_REASON } from "../../bash-background/process-registry.js"
 import { throwIfTerminal } from "../../bash-background/terminal-status.js"
 import {
 	CLASSIFIER_INVALID_OUTPUT_BLOCK_REASON,
+	CLASSIFIER_NO_MODEL_BLOCK_REASON,
 	CLASSIFIER_NOT_CONFIGURED_BLOCK_REASON,
 	CLASSIFIER_SUBAGENT_GUIDANCE,
 	CLASSIFIER_UNAVAILABLE_BLOCK_REASON,
@@ -246,16 +242,6 @@ describe("classifyToolError — tool scoping (negative cases)", () => {
 		expect(c.message).toBe("Path not found")
 	})
 
-	it("does not apply the ask_user cancellation pattern to other tools", () => {
-		const c = classifyToolError("bash", "ask_user could not route the question (user_cancelled): User cancelled")
-		expect(c.kind).toBe("failure")
-	})
-
-	it("does not apply ferment guard patterns to non-ferment tools", () => {
-		const c = classifyToolError("bash", 'Event "complete_step" is not valid in state "PHASE_ACTIVE".')
-		expect(c.kind).toBe("failure")
-	})
-
 	it("applies cross-tool harness gates on any tool", () => {
 		const c = classifyToolError("write", "Declined by user")
 		expect(c.kind).toBe("declined")
@@ -330,17 +316,6 @@ describe("classifyToolError — attribute shape", () => {
 		expect(c.kind).toBe("model_mistake")
 		expect(c.message).toBe("Tool not found")
 		expect(String(c.attrs?.tool).length).toBeLessThanOrEqual(64)
-	})
-})
-
-describe("classifyToolError — producer contract (ferment FSM)", () => {
-	it("classifies the real FSM invalid-event message as a ferment state guard", () => {
-		const ctx: FermentFsmContext = { fermentStatus: "planned", phases: [] }
-		const result = transition(FSM_STATES.PLANNED, "start_step", ctx)
-		expect(result.error).toBeDefined()
-		const c = classifyToolError("start_ferment_step", result.error ?? "")
-		expect(c.kind).toBe("blocked")
-		expect(c.message).toBe("Ferment state guard")
 	})
 })
 
@@ -464,6 +439,18 @@ describe("classifyToolError — classifier outage fixed reasons", () => {
 		)
 		expect(invalid.kind).toBe("blocked")
 		expect(invalid.attrs?.failure_code).toBe("invalid_output")
+	})
+
+	it.each([
+		"",
+		CLASSIFIER_SUBAGENT_GUIDANCE,
+	])("keeps a missing-model block in the blocked bucket (guidance: %j)", (guidance) => {
+		const c = classifyToolError(
+			"bash",
+			CLASSIFIER_NO_MODEL_BLOCK_REASON + guidance + classifierBlockReasonCodeTail("no_candidates"),
+		)
+		expect(c.kind).toBe("blocked")
+		expect(c.attrs?.failure_code).toBe("no_candidates")
 	})
 
 	it("does not absorb unknown text appended to a known base", () => {

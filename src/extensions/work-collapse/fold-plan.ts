@@ -21,13 +21,14 @@ export type FoldToolUnit = {
 /**
  * `live`: its message is still streaming, so the user must see it.
  * `turnStart`: a user prompt, so the work after it is the current turn.
+ * `decision`: a tool that waits for the user, so the work before it is done.
  * Thinking `collapsed`, `label`, `startedAt`, `endedAt`: see `ThinkingPartInfo`.
  */
 export type FoldUnit =
 	| ({ kind: "thinking"; ref: object; live: boolean } & Partial<ThinkingPartInfo>)
 	| { kind: "text"; ref: object; live: boolean }
 	| FoldToolUnit
-	| { kind: "breaker"; ref: object; turnStart?: true }
+	| { kind: "breaker"; ref: object; turnStart?: true; decision?: true }
 
 export interface FoldSegment {
 	/** Key of the first tool. Stable across renders, so row state survives. */
@@ -35,6 +36,7 @@ export interface FoldSegment {
 	/** In transcript order: thinking, tools, and in "all" mode folded text. */
 	members: FoldUnit[]
 	tools: FoldToolUnit[]
+	/** A tool runs, or the agent may still add work to this row. */
 	inProgress: boolean
 	failedCount: number
 	interruptedCount: number
@@ -53,6 +55,11 @@ export type FoldRole =
 	/** Row header. `renderSelf`: also render the owner's own content below it. */
 	| { kind: "row"; segment: FoldSegment; renderSelf: boolean }
 
+export interface FoldMemberPlacement {
+	readonly segment: FoldSegment
+	readonly ownsFooter: boolean
+}
+
 export interface FoldPlan {
 	/** Only segments that got a row. */
 	segments: FoldSegment[]
@@ -60,15 +67,22 @@ export interface FoldPlan {
 	hasCurrentTurnRow: boolean
 	/** Unknown refs are `normal`. */
 	roleOf(ref: object): FoldRole
+	/** Only for parts that fold with a row, not for parts that always stay visible. */
+	memberPlacementOf(ref: object): FoldMemberPlacement | undefined
 }
 
 /**
  * `quiet`: quiet work is on, so every tool run is a row and collapsed thinking
  * folds into rows. `turnActive`: the agent still works on the last turn.
+ * `settledTool`: key of the newest row's last tool when the agent was last
+ * idle. A run can start without a user prompt, and that row must stay finished.
+ * `regularTui`: the TUI draws on the main screen, not fullscreen.
  */
 export interface FoldOptions {
 	quiet: boolean
 	turnActive: boolean
+	settledTool?: string
+	regularTui?: boolean
 }
 
 export const DEFAULT_FOLD_OPTIONS: FoldOptions = { quiet: false, turnActive: false }
@@ -162,9 +176,9 @@ function isShownThinking(unit: FoldUnit): boolean {
 
 /**
  * Work the user is watching happen now: it never hides behind a row. Quiet
- * work shows tool progress in the row and the status line only, because a
- * block that shows while the tool runs and folds when it ends reads as a
- * flash. A collapsed label is settled there too, so neither counts as live.
+ * work shows tool progress in the row only, because a block that shows while
+ * the tool runs and folds when it ends reads as a flash. A collapsed
+ * label is settled there too, so neither counts as live.
  */
 function isLive(unit: FoldUnit, quiet: boolean): boolean {
 	if (unit.kind === "tool") return !quiet && unit.running
@@ -244,6 +258,35 @@ function thoughtOf(units: readonly FoldUnit[]): FoldSegment["thought"] {
 	return found ? thought : undefined
 }
 
+/**
+ * Between two tools nothing runs, but the work goes on. So the newest row of
+ * the current turn counts as working until the run ends or waits for the user.
+ */
+function newestRowStillWorks(
+	units: readonly FoldUnit[],
+	newest: FoldSegment,
+	mode: FoldMode,
+	options: FoldOptions,
+): boolean {
+	const lastTool = newest.tools.at(-1)
+	if (!options.turnActive || !lastTool || lastTool.key === options.settledTool) return false
+	// Tall content under the row pushes it off the main screen. Each change of a
+	// line up there makes pi-tui redraw everything and clear the scrollback.
+	if (options.regularTui && newest.open) return false
+	const after = units.slice(units.indexOf(lastTool) + 1)
+	let brokenOff = false
+	return !after.some((unit) => {
+		if (unit.kind === "breaker") {
+			brokenOff = true
+			return options.regularTui || unit.turnStart || unit.decision
+		}
+		// A tool with no row of its own: in "all" mode it joins this row later, in
+		// "tools" mode or after a breaker never, so its time must not count here.
+		if (unit.kind === "tool") return brokenOff || mode === "tools"
+		return options.regularTui && (unit.kind === "text" || isShownThinking(unit))
+	})
+}
+
 export function planFold(
 	units: readonly FoldUnit[],
 	mode: FoldMode,
@@ -253,6 +296,7 @@ export function planFold(
 	const roles = new Map<object, FoldRole>()
 	const segments: FoldSegment[] = []
 	const segmentOfTool = new Map<object, FoldSegment>()
+	const memberPlacements = new Map<object, FoldMemberPlacement>()
 
 	const kept = keptNoteIndexes(units, mode, options)
 	const keptRefs = new Set([...kept].map((index) => units[index]?.ref))
@@ -288,7 +332,18 @@ export function planFold(
 		roles.set(owner.ref, { kind: "row", segment, renderSelf: open || isLive(owner, options.quiet) })
 		for (const member of rest) roles.set(member.ref, open || isLive(member, options.quiet) ? NORMAL : HIDDEN)
 		for (const member of visible) roles.set(member.ref, NORMAL)
+
+		// Visible and live parts stay on screen when the row folds, so they do not
+		// make the row longer. The regular TUI gets no mouse clicks, so it has no footer.
+		const measured = candidates.filter((member) => !isLive(member, options.quiet))
+		const footerOwner = open && !options.regularTui ? measured.at(-1) : undefined
+		for (const member of measured) {
+			memberPlacements.set(member.ref, { segment, ownsFooter: member === footerOwner })
+		}
 	}
+
+	const newest = segments.at(-1)
+	if (newest && newestRowStillWorks(units, newest, mode, options)) newest.inProgress = true
 
 	// Rows of earlier turns are often far up in scrollback, where an "open"
 	// step would change nothing the user can see.
@@ -317,5 +372,6 @@ export function planFold(
 		segments,
 		hasCurrentTurnRow: segments.some((segment) => segment.tools.some((tool) => currentTurn.has(tool.ref))),
 		roleOf: (ref) => roles.get(ref) ?? NORMAL,
+		memberPlacementOf: (ref) => memberPlacements.get(ref),
 	}
 }

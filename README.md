@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/kimchi-logo-dark.svg">
-    <img alt="kimchi" src=".github/assets/kimchi-logo.svg" width="320">
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/kimchi-banner-dark.svg">
+    <img alt="Kimchi — terminal coding agent" src=".github/assets/kimchi-banner-light.svg" width="472">
   </picture>
 </p>
 
@@ -11,9 +11,29 @@
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/getkimchi/kimchi?style=for-the-badge"></a>
 </p>
 
-A coding agent CLI powered by [kimchi](https://kimchi.dev/). Built on the [pi-mono](https://github.com/badlogic/pi-mono) coding agent SDK, kimchi gives you an AI-powered development assistant in your terminal that connects to kimchi's LLM infrastructure.
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#models">Models</a> ·
+  <a href="#ferment--from-objective-to-watched-pr">Ferment</a> ·
+  <a href="#lsp-integration">LSP</a> ·
+  <a href="#remote-execution">Remote workspaces</a> ·
+  <a href="docs/extensions/factories.md">Factories</a> ·
+  <a href="#configuration">Configuration</a>
+</p>
 
-![kimchi](./kimchi.png)
+**[Kimchi](https://kimchi.dev/) is an AI coding agent in your terminal**, built on [pi-mono](https://github.com/badlogic/pi-mono). Run interactive or headless sessions with Kimchi's `auto` model — picking the best model for each prompt — plus built-in LSP intelligence, objective-to-PR `/ferment` runs, subagents, MCP tools, remote workspaces, and per-PR cost attribution.
+
+<p align="center">
+  <img alt="Kimchi terminal session" src=".github/assets/kimchi-demo.svg" width="880">
+</p>
+
+| Capability | What it does | Entry point |
+| --- | --- | --- |
+| **Interactive & headless CLI** | Terminal UI, IDE ACP client support, `auto` model routing (or manual override), and scripted runs | `kimchi`, `/model`, [headless guide](docs/non-interactive-runs.md) |
+| **Ferment** | Research, implement, self-review, open a PR/MR, and auto-repair CI & review threads | `/ferment`, `/ferment-v2`, [guide](docs/ferment.md) |
+| **Built-in LSP & tools** | Zero-config type-aware navigation plus shell, subagents, skills, hooks, and MCP | Loaded by default, [MCP connectors](docs/mcp-gateway-connectors.md) |
+| **Remote workspaces & factories** | Spin up cloud workspaces (`kimchi_workspace.yaml`) and manage organization factories | `/remote-workspaces`, [factories panel](docs/extensions/factories.md) |
+| **Tags & PR cost tracking** | Tag requests and attribute agent cost per pull request across Kimchi, Claude Code, Codex, and OMP | `/tags`, [cost reporting](docs/pr-cost-reporting.md) |
 
 ## Quick start
 
@@ -31,7 +51,7 @@ brew install getkimchi/tap/kimchi
 curl -fsSL https://github.com/getkimchi/kimchi/releases/latest/download/install.sh | bash
 ```
 
-The install script also adds Kimchi's work-reporting plugins to the official Claude Code and Codex CLIs it finds. They show what those sessions cost per pull request in the Kimchi console, using your Kimchi sign-in, and leave your inference settings unchanged. Kimchi's updates keep them current. To remove them, run `kimchi-bridge uninstall both`.
+The install script also adds Kimchi's work-reporting plugins to the official Claude Code, Codex and OMP CLIs it finds. They show what those sessions cost per pull request in the Kimchi console, using your Kimchi sign-in, and leave your inference settings unchanged. Kimchi's updates keep them current. To remove them, run `kimchi-bridge uninstall all`.
 
 **PowerShell (Windows):**
 
@@ -58,9 +78,9 @@ Run `kimchi --help` to see all available subcommands and flags.
 
 ### Model selection
 
-The supported model list is fetched at startup from the kimchi metadata service. Use `/model` or `ctrl+p` in the interactive CLI to switch between available models.
+By default, Kimchi uses the `auto` model, which picks the best model based on each prompt. The supported model list is fetched at startup from the kimchi metadata service — use `/model` or `ctrl+p` in the interactive CLI to switch to a specific model.
 
-All work runs on the selected model, and the status line shows it. The subagent tool remains available if you explicitly ask the agent to delegate.
+All work runs on the active model (`auto` or a manual selection), and the status line shows it. The subagent tool remains available if you explicitly ask the agent to delegate.
 
 ## Tags
 
@@ -171,7 +191,7 @@ Starting from default permission mode switches the session to auto without repla
 
 After a turn with `git push`, `gh pr create`, or `glab mr create`, Kimchi checks once for an open PR whose head is the local HEAD of the checkout the model published from (or the session directory) and is past the run's starting head. If nothing is found, the plain pending flag remains set and Kimchi tries once again at the next settle. Lookup failures and a model that stops without a PR stay silent and leave the run active until the session ends; ordinary resume requires a new `/ferment`, while `/reload` preserves continuity. Use a git worktree when unrelated uncommitted changes should remain isolated or when you want to continue other work while the PR is watched. New worktrees need their own dependency and ignored-file setup.
 
-PR Watch does not repair merge conflicts and does not reply on review threads. After a restart, automatic repairs need a new grant unless automatic watching is enabled globally. Existing `.kimchi/ferments/` V1 runs cannot be resumed by this command; `--ferment-oneshot` and `--init-git` retain the legacy V1 path for Terminal-Bench.
+PR Watch does not repair merge conflicts and does not reply on review threads. After a restart, automatic repairs need a new grant unless automatic watching is enabled globally. Legacy V1 Ferment runs cannot be resumed or migrated.
 
 See [docs/ferment.md](docs/ferment.md) for command guards, PR verification, ACP behavior, branch guidance, and known gaps.
 
@@ -206,14 +226,15 @@ When LSP servers are active, the status bar shows the server name(s) and current
 
 ## Remote execution
 
-Run a task in a cloud sandbox with `/remote-run <prompt>`. The remote agent works in the background and notifies you when it completes; you can then review its results or pull its changes back to your machine. You can also attach to existing remote sessions, sync files, or open a terminal from the CLI.
+Use `/remote-workspaces` to browse cloud workspaces, open a shell, start a session, or reattach to one. Use `/sync` to copy files between your machine and a workspace.
+
+You can also ask kimchi to run a task in the cloud, or choose to run a plan there. That remote agent works in the background and notifies you when it completes; you can then review its results or pull its changes back to your machine.
 
 ### Commands
 
 | Command | Description |
 |---------|-------------|
-| `/remote-run <prompt>` | Run a prompt on a remote sandbox worker |
-| `/remote-sessions` | Browse all workspaces and sessions; reattach with Enter |
+| `/remote-workspaces` | Browse your workspaces without waking them: open a shell, reattach, or start a new session |
 | `/sync up\|down --workspace <name> --source <path> --target <path>` | Push or pull files without restarting the session |
 | `/terminal [name-or-id]` | Open a raw SSH shell on the sandbox |
 
@@ -245,7 +266,9 @@ egressPolicy:
 
 Unknown fields inside a section are refused rather than silently ignored, and invalid values stop the command before anything is sent, naming the offending field. When you run kimchi from a subdirectory, the file is looked up walking toward the repository root.
 
-Templates apply **only when a workspace is created** — resources are immutable once provisioned, and dependencies/egress policy are applied at boot of the first pod. Editing the file later won't change an existing workspace: delete it (`/remote-sessions`) and create a new workspace to pick up new values.
+Templates apply **only when a workspace is created** — resources are immutable once provisioned, and dependencies/egress policy are applied at boot of the first pod. Editing the file later won't change an existing workspace: delete it (`/remote-workspaces`) and create a new workspace to pick up new values.
+
+Kimchi uses the file when it creates a workspace for a remote agent. The create wizard in `/remote-workspaces` uses it only when you pick **Default**, which it offers when your org has no templates. The row then reads "Default  from kimchi_workspace.yaml". A template replaces the file: a workspace gets either a template or the file's values, never both. If the file has errors, the wizard shows them and does not let you pick Default.
 
 When you attach to a remote session, you're in the **PTY overlay** — a fullscreen tabbed terminal. Use `Ctrl+B c` / `n` / `p` to open and switch tabs. Press `Ctrl+D` to drop back to local kimchi; the sandbox and agent keep running.
 
@@ -461,6 +484,13 @@ corepack enable
 pnpm install
 ```
 
+If you accidentally install with npm or Yarn, remove the generated dependency tree and any ignored npm/Yarn lockfiles, then reinstall with Corepack's pnpm:
+
+```bash
+rm -rf node_modules package-lock.json yarn.lock
+corepack pnpm install --frozen-lockfile
+```
+
 ### Commands
 
 | Command | Description |
@@ -521,7 +551,7 @@ src/
   modes/
     interactive/        -- TUI harness
     acp/                -- JSON-RPC over stdio (IDE integration)
-    teleport/           -- Remote session multiplexing
+    teleport/           -- /terminal, /sync and /ssh-config for remote workspaces
   agent-discovery/      -- Detection & migration of other coding agents
   config/               -- Config loading & merging
   auth/                 -- API key management

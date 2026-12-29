@@ -7,10 +7,6 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import surveysExtension from "./index.js"
 import { _resetSurveyStateForTests } from "./survey.js"
 
-vi.mock("../ferment/index.js", () => ({
-	getActiveFerment: vi.fn(() => undefined),
-}))
-
 const trackSurveyShown = vi.fn()
 const trackSurveyAnswered = vi.fn()
 const trackSurveyDismissed = vi.fn()
@@ -126,6 +122,29 @@ describe("surveysExtension", () => {
 		}
 	})
 
+	it("logs a survey failure without notifying", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "kimchi-surveys-"))
+		const configPath = join(tempDir, "config.json")
+		const warning = vi.spyOn(console, "warn").mockImplementation(() => {})
+		try {
+			const { handlers, api } = createMockApi()
+			surveysExtension({ configPath })(api)
+			const extCtx = createSurveyCtx()
+			extCtx.ui.custom.mockRejectedValue(new Error("boom"))
+			await getHandler(handlers, "session_start")({}, extCtx)
+			for (const text of ["one", "two", "three"]) {
+				await getHandler(handlers, "input")({ type: "input", text, source: "interactive" }, extCtx)
+				await getHandler(handlers, "agent_end")({ messages: [] }, extCtx)
+			}
+
+			await vi.waitFor(() => expect(warning).toHaveBeenCalledWith("kimchi: survey failed: boom"))
+			expect(extCtx.ui.notify).not.toHaveBeenCalled()
+		} finally {
+			warning.mockRestore()
+			rmSync(tempDir, { recursive: true, force: true })
+		}
+	})
+
 	it("registers no hooks when the survey has already been seen", () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "kimchi-surveys-"))
 		const configPath = join(tempDir, "config.json")
@@ -145,76 +164,6 @@ describe("surveysExtension", () => {
 			surveysExtension({ configPath })(api)
 
 			expect(handlers.size).toBe(0)
-		} finally {
-			rmSync(tempDir, { recursive: true, force: true })
-		}
-	})
-
-	it("shows and sends dismissal telemetry after completed ferment finishes", async () => {
-		const tempDir = mkdtempSync(join(tmpdir(), "kimchi-surveys-"))
-		const configPath = join(tempDir, "config.json")
-		try {
-			const { handlers, api } = createMockApi()
-			surveysExtension({ configPath })(api)
-			const extCtx = createSurveyCtx("\x03")
-			await getHandler(handlers, "session_start")({}, extCtx)
-			await getHandler(
-				handlers,
-				"tool_execution_end",
-			)({
-				toolCallId: "t-ferment",
-				toolName: "complete_ferment",
-				isError: false,
-			})
-			await getHandler(handlers, "agent_end")({ messages: [] }, extCtx)
-			await Promise.resolve()
-
-			expect(extCtx.ui.custom).toHaveBeenCalledTimes(1)
-			expect(trackSurveyShown).toHaveBeenCalledWith(
-				expect.objectContaining({ trigger: "ferment_completed" }),
-				"survey-test-session",
-			)
-			expect(trackSurveyDismissed).toHaveBeenCalledWith(
-				expect.objectContaining({
-					trigger: "ferment_completed",
-					reason: "ctrl_c",
-				}),
-				"survey-test-session",
-			)
-		} finally {
-			rmSync(tempDir, { recursive: true, force: true })
-		}
-	})
-
-	it("keeps a pending survey trigger until UI is available", async () => {
-		const tempDir = mkdtempSync(join(tmpdir(), "kimchi-surveys-"))
-		const configPath = join(tempDir, "config.json")
-		try {
-			const { handlers, api } = createMockApi()
-			surveysExtension({ configPath })(api)
-			const noUiCtx = createSurveyCtx("\r", false)
-			await getHandler(handlers, "session_start")({}, noUiCtx)
-			await getHandler(
-				handlers,
-				"tool_execution_end",
-			)({
-				toolCallId: "t-ferment",
-				toolName: "complete_ferment",
-				isError: false,
-			})
-			await getHandler(handlers, "agent_end")({ messages: [] }, noUiCtx)
-			await Promise.resolve()
-
-			const uiCtx = createSurveyCtx()
-			await getHandler(handlers, "agent_end")({ messages: [] }, uiCtx)
-			await Promise.resolve()
-
-			expect(noUiCtx.ui.custom).not.toHaveBeenCalled()
-			expect(uiCtx.ui.custom).toHaveBeenCalledTimes(1)
-			expect(trackSurveyShown).toHaveBeenCalledWith(
-				expect.objectContaining({ trigger: "ferment_completed" }),
-				"survey-test-session",
-			)
 		} finally {
 			rmSync(tempDir, { recursive: true, force: true })
 		}

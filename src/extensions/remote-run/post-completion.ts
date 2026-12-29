@@ -12,20 +12,16 @@ import { mkdirSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent"
-import open from "open"
 import type { BearerCredentials } from "../../auth/gateway-credentials.js"
 import { resolveGatewayCredentials } from "../../auth/gateway-credentials.js"
 import { loadConfig, resolveEndpoints } from "../../config.js"
 import { authenticateWorkspace } from "../../sandbox/cloud/auth.js"
+import { logTuiNotice } from "../../tui-console.js"
+import { openUrlInBrowser } from "../../utils/open-url-in-browser.js"
 import { deleteRemoteSession, type RemoteSessionMeta } from "../agents/manager/remote-agent-runner.js"
 import type { PersistedGitWorkflow } from "../agents/remote-run-persistence.js"
 import { readE2eSeam } from "../e2e-seam.js"
-import { FERMENT_PLAN_ONLY_MESSAGE } from "../ferment/elevation-gate.js"
-import { withWorkingHidden } from "../ferment/prompt-ui.js"
-import { defaultFermentRuntime } from "../ferment/runtime.js"
-import { createApplyAndPersist } from "../ferment/tool-helpers.js"
 import { withBlocked } from "../herdr-events.js"
-import { isFermentRunnable } from "../permissions/policy.js"
 import { markHarnessSteer } from "../steer-marker.js"
 import { trackRemoteExecution, trySessionId } from "../telemetry/index.js"
 import { SANDBOX_USER } from "../teleport/provisioning/constants.js"
@@ -39,6 +35,7 @@ import {
 	type ReviewDecision,
 	requestPlannotatorCodeReview,
 } from "./plannotator-review.js"
+import { withPromptChromeHidden } from "./prompt-ui.js"
 import { type CompletionDiffStat, collectCompletionDiff, streamRemotePatch } from "./remote-diff.js"
 import { continueCloudAgent } from "./runner.js"
 import {
@@ -92,10 +89,11 @@ function buildIdeUrl(remoteSession: RemoteSessionMeta): string {
 async function openIde(ctx: ExtensionContext, remoteSession: RemoteSessionMeta, promptPrefix: string): Promise<void> {
 	const sessionId = trySessionId(ctx)
 	trackRemoteExecution("ide.opened", promptPrefix, undefined, sessionId)
+	const url = buildIdeUrl(remoteSession)
 	try {
-		await open(buildIdeUrl(remoteSession))
+		await openUrlInBrowser(url)
 	} catch {
-		ctx.ui.notify("Could not open the web IDE in your browser.", "warning")
+		ctx.ui.notify(`Could not open the web IDE in your browser. Open this link yourself: ${url}`, "warning")
 	}
 }
 
@@ -105,11 +103,6 @@ export interface HandleRemoteCompletionOpts {
 	agentId?: string
 	/** Remote session metadata — when present, sync reuses the connection directly. */
 	remoteSession?: RemoteSessionMeta
-	/** Ferment ID when the remote agent executed a ferment plan. The ferment is
-	 *  paused during remote execution; on completion it is completed (sync) or
-	 *  resumed (review/custom), or stays paused on dismiss, so the user can
-	 *  continue locally. */
-	fermentId?: string
 	/** Git intent + captured baseline for PR-first runs — switches the
 	 *  completion dropdown to review/steer/push entries. */
 	gitWorkflow?: PersistedGitWorkflow
@@ -130,7 +123,7 @@ export interface HandleRemoteCompletionOpts {
  * @param pi - Extension API
  * @param ctx - Extension context
  * @param result - The remote agent's result text
- * @param promptPrefix - Prefix for the injected steer message (e.g. "plan" or "ferment plan")
+ * @param promptPrefix - Prefix for the injected steer message
  */
 export async function handleRemoteCompletion(
 	pi: ExtensionAPI,
@@ -168,7 +161,7 @@ export async function handleRemoteCompletion(
 	let choice: string | undefined
 	for (;;) {
 		choice = await withBlocked(pi.events, "Remote execution complete", () =>
-			withWorkingHidden(ctx.ui, () =>
+			withPromptChromeHidden(ctx, () =>
 				ctx.ui.select("Remote agent run finished. What would you like to do next?", choices),
 			),
 		)
@@ -179,7 +172,7 @@ export async function handleRemoteCompletion(
 		break
 	}
 
-	// No selection (escape/dismiss) → no-op; a paused ferment stays paused
+	// No selection (escape/dismiss) → no-op
 	if (!choice) return
 
 	switch (choice) {
@@ -187,7 +180,6 @@ export async function handleRemoteCompletion(
 			trackRemoteExecution("sync.started", promptPrefix, undefined, sessionId)
 			const synced = await syncRemoteChanges(ctx, opts?.remoteSession)
 			trackRemoteExecution(synced ? "sync.completed" : "sync.failed", promptPrefix, undefined, sessionId)
-			completeFerment(opts?.fermentId)
 			injectRemoteResult(pi, result, promptPrefix, opts, {
 				actionSuffix:
 					"\n\n---\n\nThe user synced the remote changes to their local working tree. Review the synced files if needed.",
@@ -198,7 +190,6 @@ export async function handleRemoteCompletion(
 			const actionText = await promptForCustomAction(ctx)
 			if (!actionText) return // user cancelled input
 			trackRemoteExecution("custom_action", promptPrefix, undefined, sessionId)
-			await confirmResumeFerment(ctx, opts?.fermentId)
 			injectRemoteResult(pi, result, promptPrefix, opts, {
 				actionSuffix: `\n\n---\n\nThe user wants you to: ${actionText}`,
 			})
@@ -207,7 +198,6 @@ export async function handleRemoteCompletion(
 		case REVIEW: {
 			trackRemoteExecution("viewed", promptPrefix, undefined, sessionId)
 			injectRemoteResult(pi, result, promptPrefix, opts)
-			await confirmResumeFerment(ctx, opts?.fermentId)
 			return
 		}
 	}
@@ -223,9 +213,6 @@ export interface HandleRemoteFailureOpts {
 	 *  than failing on its own — softens the steer wording and skips the
 	 *  interactive notification (the kill handler already announced the stop). */
 	stoppedByUser?: boolean
-	/** Ferment ID when the remote agent executed a ferment plan. The ferment is
-	 *  resumed (un-paused) so the user can continue locally. */
-	fermentId?: string
 }
 
 /**
@@ -233,8 +220,6 @@ export interface HandleRemoteFailureOpts {
  * handleRemoteCompletion for errored/aborted runs.
  *
  * There is no result to review or sync, so no completion dropdown is shown:
- * - The ferment paused for remote execution (if any) is resumed — a failed
- *   remote run must not leave it paused forever.
  * - Interactive sessions get an error notification.
  * - Headless sessions get a steer message instead (a notification would be
  *   invisible there): the local agent is still waiting on the completion
@@ -246,7 +231,6 @@ export function handleRemoteFailure(
 	promptPrefix: string,
 	opts?: HandleRemoteFailureOpts,
 ): void {
-	resumeFerment(opts?.fermentId)
 	if (!ctx) return
 	const detail = opts?.error?.trim() || "unknown error"
 	if (ctx.hasUI) {
@@ -378,89 +362,9 @@ async function syncRemoteChanges(ctx: ExtensionContext, remoteSession?: RemoteSe
 	}
 }
 
-/**
- * Completes the ferment after a successful remote execution + sync.
- * The ferment was paused when the remote agent was spawned; syncing means
- * the user accepted the remote work, so we mark the ferment as complete.
- *
- * The ferment was never locally activated (no phase ran locally) — the remote
- * agent handled everything. So we resume (un-pause), skip all non-terminal
- * phases (they were executed remotely), then complete the ferment.
- */
-function completeFerment(fermentId?: string): void {
-	if (!fermentId) return
-	const applyAndPersist = createApplyAndPersist(defaultFermentRuntime)
-	// Resume first — complete_ferment is blocked while paused.
-	const resumeOutcome = applyAndPersist(fermentId, { type: "resume" })
-	if (!resumeOutcome.ok) return
-	let ferment = resumeOutcome.ferment
-	// Skip all non-terminal phases — they were executed in the remote sandbox.
-	for (const phase of ferment.phases) {
-		if (!["completed", "skipped", "failed"].includes(phase.status)) {
-			const skipOutcome = applyAndPersist(fermentId, {
-				type: "skip_phase",
-				phaseId: phase.id,
-				reason: "Executed in cloud sandbox",
-			})
-			if (skipOutcome.ok) ferment = skipOutcome.ferment
-		}
-	}
-	// Now complete the ferment — all phases are terminal.
-	const completeOutcome = applyAndPersist(fermentId, {
-		type: "complete_ferment",
-		finalSummary: "Executed in cloud sandbox",
-	})
-	if (completeOutcome.ok) {
-		defaultFermentRuntime.setActive(completeOutcome.ferment)
-	} else {
-		// Fall back to the resumed/skipped state if complete failed.
-		defaultFermentRuntime.setActive(ferment)
-	}
-}
-
-/**
- * Resumes the ferment so the user can continue locally after the remote agent
- * finishes. Called for Review and Custom choices — the remote agent's
- * work is available in the transcript, but the ferment stays open for local
- * follow-up. A plan-only policy refuses the resume (ferment cannot run);
- * the ferment stays paused for the user.
- */
-function resumeFerment(fermentId?: string): void {
-	if (!fermentId) return
-	if (!isFermentRunnable()) {
-		console.error(FERMENT_PLAN_ONLY_MESSAGE)
-		return
-	}
-	const applyAndPersist = createApplyAndPersist(defaultFermentRuntime)
-	const outcome = applyAndPersist(fermentId, { type: "resume" })
-	if (outcome.ok) {
-		defaultFermentRuntime.setActive(outcome.ferment)
-	}
-}
-
-/**
- * Asks the user whether to resume the paused ferment. Only resumes if the user
- * confirms — the ferment stays paused otherwise so the user can resume later
- * via /ferment resume.
- */
-async function confirmResumeFerment(ctx: ExtensionContext, fermentId?: string): Promise<void> {
-	if (!fermentId) return
-	// A plan-only policy refuses ferment entirely — don't ask, just say why.
-	if (!isFermentRunnable()) {
-		ctx.ui.notify(FERMENT_PLAN_ONLY_MESSAGE, "warning")
-		return
-	}
-	const confirmed = await withWorkingHidden(ctx.ui, () =>
-		ctx.ui.confirm("Resume ferment?", "The ferment is paused. Resume it now to continue locally?"),
-	)
-	if (confirmed) {
-		resumeFerment(fermentId)
-	}
-}
-
 async function promptForCustomAction(ctx: ExtensionContext): Promise<string | undefined> {
-	const text = await withWorkingHidden(
-		ctx.ui,
+	const text = await withPromptChromeHidden(
+		ctx,
 		() => ctx.ui.input?.("What would you like the agent to do next?") ?? Promise.resolve(undefined),
 	)
 	return text?.trim() || undefined
@@ -503,8 +407,8 @@ async function resolvePrReviewContext(
 	git: PersistedGitWorkflow,
 	remoteSession: RemoteSessionMeta,
 ): Promise<PrReviewContext | undefined> {
-	// No pre-run baseline (its capture failed at dispatch — user already got
-	// a warning): re-capturing now would anchor the range at a post-commit
+	// No pre-run baseline (its capture failed at dispatch — the cause was
+	// logged): re-capturing now would anchor the range at a post-commit
 	// HEAD (silently poisoning the diff). Recover instead via the fork point
 	// of the base branch, when one was recorded.
 	let baseSha = git.baseSha
@@ -552,7 +456,7 @@ async function resolvePrReviewContext(
 		try {
 			result = await collect()
 		} catch (firstErr) {
-			ctx.ui.notify(`Diff collection stalled (${errMessage(firstErr)}) — retrying once…`, "info")
+			logTuiNotice(`diff collection stalled (${errMessage(firstErr)}) — retrying once…`)
 			result = await collect()
 		}
 		connection = result[0]
@@ -595,9 +499,7 @@ async function resolvePrReviewContext(
  * failure, or no commits), so the caller degrades into the standard
  * completion menu with an honest notification.
  *
- * The ferment (if any) stays paused through the whole review loop — it is
- * completed only by the sync choice (existing semantics). Dismissal
- * (Escape) keeps the remote session + branch alive for later steering;
+ * Dismissal (Escape) keeps the remote session + branch alive for later steering;
  * "Done" is terminal — it deletes the remote session (unpushed work on
  * the sandbox branch dies with the workspace TTL).
  */
@@ -627,7 +529,7 @@ async function handlePrCompletion(
 	const doRequestChanges = async (feedback: string): Promise<boolean> => {
 		if (!opts.acpSessionId) {
 			ctx.ui.notify(
-				"Cannot steer: this run's ACP session id was not captured, so the kept session cannot be steered. The session stays alive — use the remote-sessions panel.",
+				"Cannot steer: this run's ACP session id was not captured, so the kept session cannot be steered. The session stays alive — use /remote-workspaces.",
 				"error",
 			)
 			return false
@@ -640,7 +542,6 @@ async function handlePrCompletion(
 			acpSessionId: opts.acpSessionId,
 			gitWorkflow: git,
 			origin: promptPrefix,
-			fermentId: opts.fermentId,
 		})
 		return true
 	}
@@ -666,11 +567,10 @@ async function handlePrCompletion(
 		)
 		// Declined / failed: back to the menu loop.
 		if (outcome === "declined") return false
-		// Steered: NOT terminal — no ferment completion, no result injection;
-		// the background continuation re-enters this menu on completion.
+		// Steered: NOT terminal — no result injection; the background
+		// continuation re-enters this menu on completion.
 		if (outcome === "steered") return true
 		// Pulled: same cleanup + result injection as the sync exit.
-		completeFerment(opts.fermentId)
 		injectRemoteResult(pi, result, promptPrefix, opts, {
 			actionSuffix:
 				"\n\n---\n\nThe user pushed the remote branch and pulled it locally — the working branch now contains all remote commits. No local sync (rsync) was performed.",
@@ -730,7 +630,7 @@ async function handlePrCompletion(
 		// settling check below outranks the dismissal).
 		if (tracked) tracked.promise.then(() => selectAbort.abort())
 		const choice = await withBlocked(pi.events, "Remote execution complete", () =>
-			withWorkingHidden(ctx.ui, () =>
+			withPromptChromeHidden(ctx, () =>
 				ctx.ui.select(menuTitle, menuOptions, {
 					signal: selectAbort.signal,
 				}),
@@ -741,7 +641,7 @@ async function handlePrCompletion(
 			if (await applyReviewRun(tracked.settled.run)) return true
 			continue
 		}
-		// Dismissed: the branch and session stay alive, the ferment stays paused.
+		// Dismissed: the branch and session stay alive.
 		if (!choice) return true
 		if (choice === OPEN_IN_IDE) {
 			await openIde(ctx, opts.remoteSession, promptPrefix)
@@ -771,8 +671,8 @@ async function handlePrCompletion(
 			continue
 		}
 		if (choice === REQUEST_CHANGES) {
-			const feedback = await withWorkingHidden(
-				ctx.ui,
+			const feedback = await withPromptChromeHidden(
+				ctx,
 				() => ctx.ui.input?.("What should the remote agent change?") ?? Promise.resolve(undefined),
 			)
 			if (!feedback?.trim()) continue
@@ -799,13 +699,9 @@ async function handlePrCompletion(
 				try {
 					await deleteRemoteSession(opts.remoteSession, credentials, { endpoint: process.env.KIMCHI_REMOTE_ENDPOINT })
 				} catch (err) {
-					ctx.ui.notify(
-						`The changes synced, but the remote session could not be deleted: ${errMessage(err)} — the server cleans it up on TTL.`,
-						"warning",
-					)
+					logTuiNotice(`remote session could not be deleted: ${errMessage(err)}`)
 				}
 			}
-			completeFerment(opts.fermentId)
 			injectRemoteResult(pi, result, promptPrefix, opts, {
 				actionSuffix:
 					"\n\n---\n\nThe user reviewed the remote PR diff and then synced the remote changes to their local working tree. Review the synced files if needed.",
@@ -816,9 +712,11 @@ async function handlePrCompletion(
 		// failure only warns (server TTL is the backstop); the sandbox branch
 		// itself dies with the workspace.
 		trackRemoteExecution("done", promptPrefix, undefined, sessionId)
-		await deleteKeptRemoteSession(ctx, opts.remoteSession, credentials)
+		const deleted = await deleteKeptRemoteSession(opts.remoteSession, credentials)
 		ctx.ui.notify(
-			`Done — the remote session was deleted. Unpushed work on ${git.branch} is discarded when the workspace expires.`,
+			deleted
+				? `Done — the remote session was deleted. Unpushed work on ${git.branch} is discarded when the workspace expires.`
+				: `Done. The remote session could not be deleted; it expires on its own. Unpushed work on ${git.branch} is discarded when the workspace expires.`,
 			"info",
 		)
 		return true
@@ -861,7 +759,7 @@ async function consentPush(
 
 	// 1. Consent — the only gate: push, custom steer, or Cancel.
 	const consent = await withBlocked(pi.events, "Remote execution complete", () =>
-		withWorkingHidden(ctx.ui, () => ctx.ui.select(`${consentTitle}?`, [consentTitle, PUSH_CUSTOM, "Cancel"])),
+		withPromptChromeHidden(ctx, () => ctx.ui.select(`${consentTitle}?`, [consentTitle, PUSH_CUSTOM, "Cancel"])),
 	)
 	// Declined or dismissed: NOTHING is pushed — not remotely, not locally.
 	if (!consent || consent === "Cancel") return "declined"
@@ -871,7 +769,10 @@ async function consentPush(
 	// re-enters the PR menu); failure / empty input falls back to the menu.
 	if (consent === PUSH_CUSTOM) {
 		if (!opts?.steer) return "declined"
-		const text = await withWorkingHidden(ctx.ui, () => ctx.ui.input?.(PUSH_CUSTOM_PROMPT) ?? Promise.resolve(undefined))
+		const text = await withPromptChromeHidden(
+			ctx,
+			() => ctx.ui.input?.(PUSH_CUSTOM_PROMPT) ?? Promise.resolve(undefined),
+		)
 		if (!text?.trim()) return "declined"
 		return (await opts.steer(text.trim())) ? "steered" : "declined"
 	}
@@ -881,7 +782,7 @@ async function consentPush(
 	let push: PushResult = await pushBranchRemotely({ connection, branch })
 	if (!push.ok) {
 		const fallback = await withBlocked(pi.events, "Remote execution complete", () =>
-			withWorkingHidden(ctx.ui, () =>
+			withPromptChromeHidden(ctx, () =>
 				ctx.ui.select(
 					`Sandbox push failed (${push.ok ? "" : push.failure.kind}): ${push.ok ? "" : push.failure.reason}\n\nPush the exact same commits from your machine using your local git credentials instead?`,
 					[PUSH_LOCAL_FALLBACK, "Cancel"],
@@ -898,7 +799,7 @@ async function consentPush(
 		push = await pushViaLocalFallback({ connection, branch, localRepo: ctx.cwd })
 		if (!push.ok) {
 			ctx.ui.notify(
-				`Local fallback push also failed (${push.failure.kind}): ${push.failure.reason}. Nothing was pushed — the branch stays on the sandbox.`,
+				`Local fallback push also failed (${push.failure.kind}): ${push.failure.reason.replace(/\.$/, "")}. Nothing was pushed — the branch stays on the sandbox.`,
 				"error",
 			)
 			return "declined"
@@ -954,7 +855,7 @@ async function pushAndPullLocally(
 		"Opening the Plannotator code-review UI in your browser (needs @plannotator/pi-extension installed). If nothing opens, the extension is not installed.",
 		"info",
 	)
-	await deleteKeptRemoteSession(ctx, run.opts.remoteSession, run.credentials)
+	await deleteKeptRemoteSession(run.opts.remoteSession, run.credentials)
 	return "pulled"
 }
 
@@ -977,21 +878,19 @@ function firePlannotatorCodeReview(pi: ExtensionAPI, cwd: string, baseBranch?: s
 
 /**
  * Delete the kept-alive remote session after a terminal action. A failure is
- * notified but never aborts the flow — the server TTL is the backstop.
+ * logged but never aborts the flow — the server TTL is the backstop.
  */
 async function deleteKeptRemoteSession(
-	ctx: ExtensionContext,
 	remoteSession: RemoteSessionMeta,
 	credentials: BearerCredentials,
-): Promise<void> {
-	if (readE2eSeam("KIMCHI_E2E_FAKE_SANDBOX_GIT") === "1") return // TUI-E2E seam: nothing real to delete
+): Promise<boolean> {
+	if (readE2eSeam("KIMCHI_E2E_FAKE_SANDBOX_GIT") === "1") return true // TUI-E2E seam: nothing real to delete
 	try {
 		await deleteRemoteSession(remoteSession, credentials, { endpoint: process.env.KIMCHI_REMOTE_ENDPOINT })
+		return true
 	} catch (err) {
-		ctx.ui.notify(
-			`The remote session could not be deleted: ${errMessage(err)} — the server cleans it up on TTL.`,
-			"warning",
-		)
+		logTuiNotice(`remote session could not be deleted: ${errMessage(err)}`)
+		return false
 	}
 }
 

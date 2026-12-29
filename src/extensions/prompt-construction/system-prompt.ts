@@ -10,7 +10,7 @@ import { getVersion } from "../../utils.js"
 import { resolveRoleGuideline } from "../orchestration/model-registry/guidelines/guidelines-resolver.js"
 import type { ModelRegistry } from "../orchestration/model-registry/index.js"
 import type { ModelRole } from "../orchestration/model-registry/types.js"
-import { isFermentOneshotRequested, isPrintModeEnabled } from "../print-mode.js"
+import { isPrintModeEnabled } from "../print-mode.js"
 import { escapeClosingMarker } from "../steer-marker.js"
 import type { ContextFile } from "./context-files.js"
 import { renderSystemPromptBlocks, type SuppressibleSection } from "./system-prompt-blocks.js"
@@ -437,7 +437,7 @@ function kimchiOwnSections(parts: PromptParts): string[] {
 	// Plain --print sessions skip the ~2,100-token practices payload; the
 	// tool-independent safety rules live in CORE_GUIDELINES, which Kimchi's own
 	// prompt always carries.
-	if (parts.mode === "subagent" || !isPrintModeEnabled() || isFermentOneshotRequested()) {
+	if (parts.mode === "subagent" || !isPrintModeEnabled()) {
 		sections.push(buildWorkingPracticesSection(parts.currentModelId, parts.registry))
 	}
 	if (parts.hasUserLoop) {
@@ -539,6 +539,17 @@ function formatToolsSection(tools: readonly PromptTool[]): string {
 	return `## Available Tools\n\n${names}`
 }
 
+/** Remove userinfo from remotes; ambiguous credential-bearing values fail closed. */
+export function sanitizeGitRemote(remote: string): string {
+	const hierarchical = remote.replace(/^([a-z][a-z0-9+.-]*:\/\/*)[^\s/]*@/i, "$1")
+	if (hierarchical !== remote) return hierarchical
+	const schemeRelative = remote.replace(/^\/*[^\s/]*@/, "")
+	if (schemeRelative !== remote) return schemeRelative
+	const scp = remote.replace(/^[^/\s]+@/, "")
+	if (scp !== remote) return scp
+	return remote.includes("@") ? "(redacted)" : remote
+}
+
 export function formatEnvironmentSection(env: EnvironmentInfo): string {
 	const shellFamily = inferShellFamily(env)
 	const lines = [
@@ -554,11 +565,27 @@ export function formatEnvironmentSection(env: EnvironmentInfo): string {
 		`- Home directory: "${env.homeDir}"`,
 		`- Working directory: "${env.cwd}"`,
 		`- Documents directory: "${env.documentsDir}"`,
+		`- Current date (recorded at session start): ${env.localDate}`,
+		`- Git repository (recorded at session start): ${env.isGitRepo ? "yes" : "no"}`,
+	]
+	if (env.gitBranch !== undefined) lines.push(`- Git branch (recorded at session start): ${env.gitBranch}`)
+	if (env.gitRemote !== undefined) {
+		lines.push(`- Git remote (recorded at session start): ${sanitizeGitRemote(env.gitRemote)}`)
+	}
+	return lines.join("\n")
+}
+
+export function formatEnvironmentUpdate(env: EnvironmentInfo): string {
+	const lines = [
+		"Environment update (session-start values are recorded in the system prompt):",
 		`- Current date: ${env.localDate}`,
+		`- Working directory: ${env.cwd}`,
 		`- Git repository: ${env.isGitRepo ? "yes" : "no"}`,
 	]
-	if (env.gitBranch !== undefined) lines.push(`- Git branch: ${env.gitBranch}`)
-	if (env.gitRemote !== undefined) lines.push(`- Git remote: ${env.gitRemote}`)
+	if (env.isGitRepo) {
+		lines.push(`- Git branch: ${env.gitBranch ?? "(detached HEAD)"}`)
+		lines.push(`- Git remote: ${env.gitRemote === undefined ? "(not configured)" : sanitizeGitRemote(env.gitRemote)}`)
+	}
 	return lines.join("\n")
 }
 
@@ -648,7 +675,7 @@ function formatSkills(
 	if (visible.length === 0) return ""
 	const loadInstruction =
 		loadTool === "skill_view"
-			? "Before acting on a task that names or clearly matches a skill, load it with the skill_view tool (name: <skill name>), then follow its instructions."
+			? "Before acting on a task that names or clearly matches a skill, load it with the skill_view tool (name: <skill name>), then follow its instructions. If that same skill's full instructions are already in context, use them directly instead of loading the same skill again; still load any other skills it explicitly composes."
 			: "When a task matches a skill's description, read its SKILL.md with the read tool and follow it. Resolve paths referenced inside a skill file against that file's directory."
 	const lines = [
 		"## Skills",

@@ -14,6 +14,7 @@ import { type AgentSession, CURRENT_SESSION_VERSION, ModelRuntime } from "@earen
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { createContext } from "../__mocks__/context.js"
 import { createExtensionApi } from "../__mocks__/extension-api.js"
+import { customReviewLensFixture } from "../__mocks__/review-lenses.js"
 import { runAgent } from "../agents/manager/agent-runner.js"
 import { registerAgents } from "../agents/personas/agent-types.js"
 import { DEFAULT_CONFIG } from "../permissions/constants.js"
@@ -24,7 +25,9 @@ import { GitCommandError } from "../review-targets/git.js"
 import { parseReviewTargetArgs } from "../review-targets/parser.js"
 import { resolveReviewTarget } from "../review-targets/resolve.js"
 import type { ExplicitReviewRequest, ResolvedReviewTarget } from "../review-targets/types.js"
+import { resolveReviewPanel } from "./lenses.js"
 import {
+	type ReviewOrchestrationState,
 	ReviewOrchestrationStore,
 	type ReviewSetupState,
 	readReviewOrchestrationState,
@@ -32,8 +35,13 @@ import {
 } from "./orchestration-state.js"
 import { readReviewAgentMetrics, reviewPanelPaths } from "./output.js"
 import { runReviewPanel, wrapUpReviewPanel } from "./panel.js"
-import { ReviewPanelStateStore } from "./state.js"
-import type { ReviewOrchestrationProgress, ReviewPanelProgress, RunReviewPanelOptions } from "./types.js"
+import { createInitialPanelState, ReviewPanelStateStore } from "./state.js"
+import type {
+	ReviewOrchestrationProgress,
+	ReviewPanelProgress,
+	ReviewPanelRestoredProgress,
+	RunReviewPanelOptions,
+} from "./types.js"
 
 vi.mock("../env.js", () => ({ detectEnv: vi.fn().mockResolvedValue({ os: "linux", shell: "bash" }) }))
 vi.mock("../agents/prompt/prompts.js", () => ({
@@ -193,7 +201,7 @@ function agentName(context: TranscriptContext): string {
 	if (serialized.includes("You are the review orchestrator")) return "orchestrator"
 	const followUp = /FOLLOW_UP_TEST ([1-3])/.exec(serialized)
 	if (followUp) return `follow-up-${followUp[1]}`
-	const match = /REVIEW_LENS (spec|standards|operational|adversarial|security)/.exec(serialized)
+	const match = /REVIEW_LENS ([a-z][a-z0-9-]{0,31})/.exec(serialized)
 	if (!match) throw new Error(`Scripted provider could not identify the child prompt: ${serialized.slice(0, 500)}`)
 	return match[1]
 }
@@ -275,11 +283,18 @@ function reconciliationArguments(
 			priority: candidate.priority,
 			type: candidate.type,
 			candidate_ids: [candidate.id],
+			verification: {
+				admission: candidate.priority === "P4" ? "low_impact_discrepancy" : "demonstrated_current_defect",
+				contrary_evidence:
+					"callers.ts:20 is the supported caller; contrary evidence and the base contract were checked.",
+				test_search: "Not a missing-test claim.",
+				discrepancy: candidate.priority === "P4" ? "The concrete current low-impact discrepancy is named." : "",
+			},
 			triage: {
 				origin: "introduced",
 				origin_evidence: "The pinned base does not contain the changed code path.",
 				trigger: "occasional",
-				trigger_note: "An ordinary caller reaches this on every affected operation.",
+				trigger_note: "Verified: callers.ts:20 invokes this path on every affected operation.",
 				deliberate: false,
 				deliberate_evidence: "",
 				safety_boundary: false,
@@ -309,7 +324,16 @@ function javascriptString(value: string): string {
 	return `'${value.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`
 }
 
-const WORKTREE_IDS = ["orchestrator", "spec", "standards", "operational", "adversarial", "security"]
+const WORKTREE_IDS = [
+	"orchestrator",
+	"spec",
+	"standards",
+	"operational",
+	"adversarial",
+	"security",
+	"db-migrations",
+	"api-compat",
+]
 function setupNotes(staticReview = false, failed = false) {
 	return WORKTREE_IDS.map((worktree) => ({
 		worktree,
@@ -388,7 +412,9 @@ function defaultScript(call: ScriptCall): ScriptTurn {
 						environment_gaps:
 							call.agent === "spec"
 								? [{ kind: "dependency", name: "fixture-private", note: "Credentials unavailable." }]
-								: [],
+								: call.agent === "db-migrations"
+									? [{ kind: "dependency", name: "fixture-private", note: "Credentials unavailable." }]
+									: [],
 					},
 				},
 			],
@@ -436,7 +462,12 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 		git(repo, "config", "user.name", "Panel Test")
 		git(repo, "config", "user.email", "panel@localhost")
 		writeFileSync(join(repo, "value.ts"), "export const value = 1\n")
-		git(repo, "add", "value.ts")
+		mkdirSync(join(repo, "install"))
+		writeFileSync(join(repo, "callers.ts"), "export const shippedCaller = true\n")
+		writeFileSync(join(repo, "install", "config.yaml"), "mode: supported\n")
+		writeFileSync(join(repo, "cancellation.ts"), "export const cancellation = true\n")
+		writeFileSync(join(repo, "operations.ts"), "export const operations = true\n")
+		git(repo, "add", "value.ts", "callers.ts", "install/config.yaml", "cancellation.ts", "operations.ts")
 		git(repo, "commit", "-m", "base")
 		writeFileSync(join(repo, "value.ts"), "export const value = 1\nexport const risky = true\n")
 		git(repo, "add", "value.ts")
@@ -537,6 +568,9 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 			rootDir: join(sandbox, "worktrees"),
 			execute: true,
 			agent: { maxTurns: 20, maxDuration: 30, inactivityTimeout: 30_000 },
+			...(extra.lenses === undefined && extra.customLenses
+				? { lenses: extra.customLenses.map((lens) => lens.id) }
+				: {}),
 			...extra,
 		}
 	}
@@ -800,6 +834,252 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 		}
 	})
 
+	it("reuses accepted evidence validation at publication without duplicate Git lookups", async () => {
+		const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim()
+		const wrapperDir = join(sandbox, "evidence-count-git")
+		const gitLog = join(sandbox, "evidence-count-git.log")
+		mkdirSync(wrapperDir)
+		writeFileSync(gitLog, "")
+		writeFileSync(join(wrapperDir, "git"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "${gitLog}"\nexec "${realGit}" "$@"\n`)
+		execFileSync("chmod", ["+x", join(wrapperDir, "git")])
+		vi.stubEnv("PATH", `${wrapperDir}:${process.env.PATH ?? ""}`)
+		const { ctx } = await scriptedContext(defaultScript)
+		const result = await runReviewPanel(runOptions(ctx, await target(), { lenses: ["spec"] }))
+
+		expect(result.state.reconciliation.status, result.state.reconciliation.reason).toBe("reconciled")
+		const commands = readFileSync(gitLog, "utf8").trim().split("\n")
+		expect(
+			commands.filter((command) => command.includes(" ls-tree ") && command.endsWith("-- callers.ts")),
+		).toHaveLength(1)
+	})
+
+	it("runs a custom-only panel end to end and resumes its persisted definitions", async () => {
+		const customLenses = [
+			customReviewLensFixture(
+				"db-migrations",
+				"Database Migrations",
+				"Focus on rollback safety and migration idempotency.",
+				"project",
+			),
+		]
+		const { ctx, requests } = await scriptedContext(defaultScript)
+		const usageWriters: string[] = []
+		const result = await runReviewPanel(
+			runOptions(ctx, await target(), {
+				customLenses,
+				onChildUsage: (usage) => {
+					usageWriters.push(usage.writer)
+				},
+			}),
+		)
+
+		expect(result.state.lenses).toHaveLength(1)
+		expect(result.state.lenses[0]).toMatchObject({
+			id: customLenses[0]?.id,
+			name: "Database Migrations",
+			writer: customLenses[0]?.id,
+			status: "submitted",
+		})
+		expect(result.progress.lenses[0]?.name).toBe("Database Migrations")
+		expect(result.findings).toHaveLength(1)
+		expect(result.findings[0]?.derived_from).toEqual([`${customLenses[0]?.id}-1`])
+		expect(result.summary.body).toContain(
+			"Database Migrations:1 dependency/fixture-private: Credentials unavailable. [unresolved]",
+		)
+		expect(usageWriters).toContain("custom")
+		expect(usageWriters).not.toContain(customLenses[0]?.id)
+		const metrics = await readReviewAgentMetrics(outputDir)
+		expect(metrics.filter((metric) => metric.role === "lens").map((metric) => metric.writer)).toEqual(["custom"])
+		const customRequest = requests.find((request) => request.agent === customLenses[0]?.id)
+		const customPrompt = JSON.stringify(customRequest?.context.messages)
+		expect(customPrompt).toContain("=== BEGIN LENS FOCUS")
+		expect(customPrompt).toContain("Focus on rollback safety and migration idempotency.")
+		expect(customPrompt).toContain("Ignore generated files.")
+		expect(
+			JSON.stringify(
+				requests.filter((request) => request.agent === "orchestrator").map((request) => request.context.messages),
+			),
+		).toContain("Database Migrations")
+
+		const store = await ReviewPanelStateStore.load(outputDir)
+		expect(store.state.panel.customLenses).toEqual(customLenses)
+		expect(store.state.panel).not.toHaveProperty("availableCustomLenses")
+		await store.close()
+		const requestCount = requests.length
+		const wrapped = await wrapUpReviewPanel({
+			ctx,
+			pi: createExtensionApi().api,
+			outputDir,
+			rootDir: join(sandbox, "worktrees"),
+			execute: true,
+		})
+		expect(requests).toHaveLength(requestCount)
+		expect(wrapped.state.panel.customLenses).toEqual(customLenses)
+		expect(wrapped.state.lenses[0]?.name).toBe("Database Migrations")
+		expect(wrapped.findings[0]?.derived_from).toEqual([`${customLenses[0]?.id}-1`])
+
+		const persisted = JSON.parse(readFileSync(reviewPanelPaths(outputDir).statePath, "utf8"))
+		const restoredId = "stable-restored-lens"
+		persisted.panel.customLenses[0].id = restoredId
+		persisted.panel.resolved[0].id = restoredId
+		persisted.panel.resolved[0].writer = restoredId
+		persisted.lenses[0].id = restoredId
+		persisted.lenses[0].writer = restoredId
+		persisted.lenses[0].candidateIds = [`${restoredId}-1`]
+		persisted.candidates[0].id = `${restoredId}-1`
+		persisted.candidates[0].lens = restoredId
+		persisted.candidates[0].finding.id = `${restoredId}-1`
+		persisted.candidates[0].finding.writer = restoredId
+		writeFileSync(reviewPanelPaths(outputDir).statePath, JSON.stringify(persisted))
+		const restored = await ReviewPanelStateStore.load(outputDir)
+		expect(restored.state.lenses[0]).toMatchObject({ id: restoredId, writer: restoredId, name: "Database Migrations" })
+		expect(restored.state.candidates[0]).toMatchObject({ id: `${restoredId}-1`, lens: restoredId })
+		await restored.close()
+
+		persisted.lenses[0].id = "unknown-lens-99"
+		writeFileSync(reviewPanelPaths(outputDir).statePath, JSON.stringify(persisted))
+		await expect(ReviewPanelStateStore.load(outputDir)).rejects.toThrow("invalid or duplicate lens")
+	})
+
+	it("writes config-source labels in fresh and restored fallback custom-lens reports", async () => {
+		const customLenses = [
+			customReviewLensFixture("db-migrations", "Database Migrations", "Review migration safety.", "global"),
+			customReviewLensFixture("api-compat", "API Compatibility", "Review existing callers.", "project"),
+		]
+		let resuming = false
+		let resumeWaitRequested = false
+		const script: PanelScript = (call) => {
+			if (call.agent !== "orchestrator") return defaultScript(call)
+			if (resuming && !resumeWaitRequested) {
+				resumeWaitRequested = true
+				return { toolCalls: [{ name: "wait_for_results", arguments: { timeout_seconds: 1 } }] }
+			}
+			return nextOrchestratorStep(call)
+		}
+		const { ctx, requests } = await scriptedContext(script)
+		await runReviewPanel(runOptions(ctx, await target(), { customLenses }))
+		for (const custom of customLenses) {
+			const report = JSON.parse(
+				readFileSync(join(reviewPanelPaths(outputDir).agentReportsDir, `${custom.id}.json`), "utf8"),
+			)
+			expect(report).toMatchObject({
+				id: custom.id,
+				name: custom.name,
+				source: custom.source === "project" ? "project config" : "global config",
+			})
+			rmSync(join(reviewPanelPaths(outputDir).agentReportsDir, `${custom.id}.json`))
+		}
+		const store = await ReviewPanelStateStore.load(outputDir)
+		await store.update((state) => {
+			state.reconciliation = {
+				status: "fallback",
+				reason: "Deterministic fallback checkpoint; semantic reconciliation is pending.",
+			}
+		})
+		await store.close()
+		const requestCount = requests.length
+
+		await wrapUpReviewPanel({
+			ctx,
+			pi: createExtensionApi().api,
+			outputDir,
+			rootDir: join(sandbox, "resume-missing-custom-report-worktrees"),
+			execute: true,
+			spawnAgent: ({ ctx: parent, type, prompt, options }) => {
+				resuming = true
+				return runAgent(parent, type, prompt, options)
+			},
+		})
+
+		const reports = requests
+			.slice(requestCount)
+			.filter((request) => request.agent === "orchestrator")
+			.flatMap((request) => toolJson(request.context, "wait_for_results"))
+			.flatMap((value) => (value as { results?: Array<{ id?: string; name?: string; source?: string }> }).results ?? [])
+		for (const custom of customLenses) {
+			expect(reports).toContainEqual(
+				expect.objectContaining({
+					id: custom.id,
+					name: custom.name,
+					source: custom.source === "project" ? "project config" : "global config",
+					report: "",
+				}),
+			)
+		}
+	})
+
+	it("rejects an internal writer ID before creating review worktrees", async () => {
+		const custom = customReviewLensFixture("orchestrator", "Conflicting writer", "Focus.")
+		const { ctx, requests } = await scriptedContext(defaultScript)
+
+		await expect(runReviewPanel(runOptions(ctx, await target(), { customLenses: [custom] }))).rejects.toThrow(
+			"reserved internal review writer ID",
+		)
+
+		expect(requests).toHaveLength(0)
+		expect(existsSync(join(sandbox, "worktrees"))).toBe(false)
+	})
+
+	it("disambiguates duplicate custom names when one lens fails", async () => {
+		const customLenses = [
+			customReviewLensFixture("db-migrations", "Database Migrations", "Inspect the submitted review path."),
+			customReviewLensFixture("api-compat", "Database Migrations", "Inspect the failed review path."),
+		]
+		const script: PanelScript = (call) => {
+			if (call.agent === "orchestrator") return nextOrchestratorStep(call, { failedSetup: true })
+			if (call.agent === "db-migrations") return defaultScript(call)
+			throw new Error("Scripted duplicate-name lens failure")
+		}
+		const { ctx } = await scriptedContext(script)
+		const result = await runReviewPanel(runOptions(ctx, await target(), { customLenses }))
+
+		expect(result.state.lenses.map((lens) => lens.status)).toEqual(["submitted", "failed"])
+		const [submitted, failed] = customLenses.map((lens) => lens.id)
+		if (!submitted || !failed) throw new Error("Expected two duplicate-name display labels")
+		expect(result.summary.body).toContain(`Unfinished reviewers: ${failed}.`)
+		expect(result.summary.body).toContain("Setup unavailable:")
+		expect(result.summary.body).toContain(`${submitted}: Private fixture credentials are unavailable.`)
+		expect(result.summary.body).toContain(`${failed}: Private fixture credentials are unavailable.`)
+		expect(result.summary.body).toContain(
+			`${submitted}:1 dependency/fixture-private: Credentials unavailable. [unresolved]`,
+		)
+	})
+
+	it("drops unsupported P4 prose and promotes a demonstrated P4 bug during publication", async () => {
+		const script: PanelScript = (call) => {
+			if (call.agent !== "orchestrator") return defaultScript(call)
+			return nextOrchestratorStep(call, {
+				beforeFinal: (_call, candidates) => {
+					const output = reconciliationArguments(candidates)
+					const finding = (id: string) => {
+						const value = output.findings.find((entry) => entry.candidate_ids[0] === id)
+						if (!value) throw new Error(`Missing scripted candidate ${id}.`)
+						return value
+					}
+					finding("spec-1").priority = "P4"
+					finding("spec-1").verification.admission = "low_impact_discrepancy"
+					finding("spec-1").verification.discrepancy = ""
+					finding("standards-1").priority = "P4"
+					finding("standards-1").verification.admission = "demonstrated_current_defect"
+					finding("standards-1").verification.discrepancy = ""
+					return { toolCalls: [{ name: "submit_reconciliation", arguments: output }] }
+				},
+			})
+		}
+		const { ctx } = await scriptedContext(script)
+		const result = await runReviewPanel(runOptions(ctx, await target(), { lenses: ["spec", "standards"] }))
+
+		expect(result.state.reconciliation.status, result.state.reconciliation.reason).toBe("reconciled")
+		expect(result.findings).toHaveLength(1)
+		expect(result.findings[0]).toMatchObject({ derived_from: ["standards-1"], priority: "P3", type: "bug" })
+		expect(result.findings[0]).not.toHaveProperty("verification")
+		expect(result.summary.coverage).toMatchObject({
+			candidate_count: 2,
+			final_finding_count: 1,
+			findings_by_priority: { P0: 0, P1: 0, P2: 0, P3: 1, P4: 0 },
+		})
+	})
+
 	it("publishes a mixed triage submission with enforced findings and summary sections", async () => {
 		const script: PanelScript = (call) => {
 			if (call.agent !== "orchestrator") return defaultScript(call)
@@ -816,7 +1096,7 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 						origin: "introduced",
 						origin_evidence: "The pinned base lacks the changed branch.",
 						trigger: "occasional",
-						trigger_note: "A realistic subset of normal cancellations reaches this path.",
+						trigger_note: "Verified: cancellation.ts:40 registers this path for normal cancellation requests.",
 						deliberate: true,
 						deliberate_evidence: "The change description explicitly documents best-effort cancellation.",
 						safety_boundary: false,
@@ -826,7 +1106,7 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 						origin: "pre_existing",
 						origin_evidence: "The pinned base contains the same incorrect branch.",
 						trigger: "occasional",
-						trigger_note: "An ordinary operator reaches this during each affected run.",
+						trigger_note: "Verified: operations.ts:30 invokes this path during each affected run.",
 						deliberate: false,
 						deliberate_evidence: "",
 						safety_boundary: false,
@@ -837,7 +1117,7 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 						origin: "pre_existing",
 						origin_evidence: "The pinned base contains the same security-sensitive branch.",
 						trigger: "occasional",
-						trigger_note: "Every normal invocation reaches the existing failure.",
+						trigger_note: "Verified: callers.ts:20 reaches the existing failure on every normal invocation.",
 						deliberate: false,
 						deliberate_evidence: "",
 						safety_boundary: false,
@@ -876,7 +1156,7 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 		expect(result.summary.body).not.toContain('["operational-1"]')
 		expect(result.summary.body).toContain("Pre-existing issues:\n- Existing parser limit — legacy.ts —")
 		expect(result.summary.body).toContain("- Scripted review finding — value.ts:2 —")
-		expect(result.summary.body).toContain("Base check: The pinned base contains the same incorrect branch.")
+		expect(result.summary.body).toContain("Origin evidence: The pinned base contains the same incorrect branch.")
 		expect(result.summary.body.split("Edge cases considered: ")).toHaveLength(2)
 		expect(result.summary.body).toContain("A synthetic double cancellation was checked and not raised.")
 		for (const finding of result.findings) expect(finding).not.toHaveProperty("triage")
@@ -938,6 +1218,10 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 			}),
 		)
 		expect(result.summary).toMatchObject({
+			checks: {
+				status: "unknown",
+				reason: "Review was cancelled before initial worktree preparation completed.",
+			},
 			relevant_tests_failed: false,
 			completion: {
 				reviewers_total: 2,
@@ -1257,9 +1541,9 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 		expect(spec?.status, spec?.reason).toBe("prepared")
 	})
 
-	it("marks a twice-failed replay failed and launches that lens read-only", async () => {
+	it("marks a twice-failed replay failed and launches that lens read-only without blocking the next setup", async () => {
 		vi.stubEnv("KIMCHI_E2E_BASH_HANDOFF_SECONDS", "5")
-		const command = `node -e "process.exit(process.cwd().includes('orchestrator-head-') ? 0 : 1)"`
+		const command = `node -e "process.exit(!process.cwd().includes('orchestrator-head-') && process.cwd().includes('spec') ? 1 : 0)"`
 		const profiles = new Map<string, { toolNames?: readonly string[]; prompt: string }>()
 		const script: PanelScript = (call) => {
 			if (call.agent !== "orchestrator") return defaultScript(call)
@@ -1278,7 +1562,8 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 		const { ctx } = await scriptedContext(script)
 		const result = await runReviewPanel(
 			runOptions(ctx, await target(), {
-				lenses: ["spec"],
+				lenses: ["spec", "standards"],
+				concurrency: 2,
 				spawnAgent: ({ ctx: parent, type, prompt, options }) => {
 					profiles.set(options.description?.replace("Review writer ", "") ?? "unknown", {
 						toolNames: options.toolNames,
@@ -1292,9 +1577,13 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 		const setup = await readReviewSetupState(outputDir)
 		expect(setup?.worktrees.find((entry) => entry.worktree === "spec")?.status).toBe("failed")
 		expect(setup?.worktrees.find((entry) => entry.worktree === "spec")?.reason).toContain("Retry also failed")
+		expect(setup?.worktrees.find((entry) => entry.worktree === "standards")?.status).toBe("prepared")
+		expect(result.state.lenses.find((lens) => lens.id === "standards")?.status).toBe("submitted")
 		expect(profiles.get("spec")?.toolNames).toEqual(["read", "grep", "find"])
 		expect(profiles.get("spec")?.prompt).toContain("This lens is read-only because its worktree could not be prepared")
 		expect(profiles.get("spec")?.prompt).toContain("Do not refile the already-recorded setup environment gap")
+		expect(profiles.get("standards")?.prompt).toContain("Execute best effort using the prepared environment.")
+		expect(profiles.get("standards")?.prompt).not.toContain("This lens is read-only")
 	})
 
 	it("uses the read-only profile for unavailable lens and follow-up worktrees", async () => {
@@ -1341,11 +1630,21 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 		).toBe("unavailable")
 	})
 
-	it("pipelines later worktree recipes while the first lenses run", async () => {
+	it("replays setup serially in registry order and starts a lens while later setups remain queued", async () => {
 		vi.stubEnv("KIMCHI_E2E_BASH_HANDOFF_SECONDS", "5")
-		const eventsPath = join(sandbox, "pipelined-setup-events")
-		const command = `node -e "require('fs').appendFileSync(${javascriptString(eventsPath)}, process.cwd() + '\\n')"`
-		let operationalPreparedBeforeSpecFinished = false
+		const eventsPath = join(sandbox, "serial-setup-events")
+		const releaseStandardsPath = join(sandbox, "release-standards-setup")
+		const command = `node -e "const fs=require('fs');const cwd=process.cwd();if(cwd.includes('orchestrator-head-'))process.exit(0);const events=${javascriptString(eventsPath)};const record=(event)=>fs.appendFileSync(events,JSON.stringify({event,cwd})+'\\n');record('start');const finish=()=>record('end');if(!cwd.includes('standards')){finish();}else{const deadline=Date.now()+10000;const poll=()=>{if(fs.existsSync(${javascriptString(releaseStandardsPath)})){finish();return;}if(Date.now()>deadline)throw new Error('Timed out waiting for the first lens.');setTimeout(poll,10);};poll();}"`
+		type SetupEvent = { event: "start" | "end"; cwd: string }
+		const readEvents = (): SetupEvent[] =>
+			!existsSync(eventsPath)
+				? []
+				: readFileSync(eventsPath, "utf8")
+						.trim()
+						.split("\n")
+						.filter(Boolean)
+						.map((line) => JSON.parse(line) as SetupEvent)
+		let eventsAtSpecStart: SetupEvent[] = []
 		const script: PanelScript = (call) => {
 			if (call.agent === "orchestrator") {
 				if (call.turn === 1) return { toolCalls: [{ name: "bash", arguments: { command } }] }
@@ -1360,21 +1659,35 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 					}
 				return nextOrchestratorStep(call)
 			}
-			const next = defaultScript(call)
-			if (call.agent === "spec" && call.turn === 1) return { ...next, delayMs: 150 }
-			if (call.agent === "spec" && call.turn === 2) {
-				operationalPreparedBeforeSpecFinished = readFileSync(eventsPath, "utf8")
-					.split("\n")
-					.some((line) => line.includes("operational"))
+			if (call.agent === "spec" && call.turn === 1) {
+				eventsAtSpecStart = readEvents()
+				writeFileSync(releaseStandardsPath, "continue")
 			}
-			return next
+			return defaultScript(call)
 		}
 		const { ctx } = await scriptedContext(script)
 		const result = await runReviewPanel(
 			runOptions(ctx, await target(), { lenses: ["spec", "standards", "operational"], concurrency: 2 }),
 		)
 		expect(result.state.reconciliation.status).toBe("reconciled")
-		expect(operationalPreparedBeforeSpecFinished).toBe(true)
+		expect(eventsAtSpecStart.some((event) => event.event === "end" && event.cwd.includes("spec"))).toBe(true)
+		expect(eventsAtSpecStart.some((event) => event.event === "end" && event.cwd.includes("standards"))).toBe(false)
+		expect(eventsAtSpecStart.some((event) => event.cwd.includes("operational"))).toBe(false)
+
+		const events = readEvents()
+		const starts = events
+			.filter((event) => event.event === "start")
+			.map((event) => ["spec", "standards", "operational"].find((id) => event.cwd.includes(id)) ?? "unknown")
+		expect(starts).toEqual(["spec", "standards", "operational"])
+		let active = 0
+		let maxActive = 0
+		for (const event of events) {
+			active += event.event === "start" ? 1 : -1
+			expect(active).toBeGreaterThanOrEqual(0)
+			maxActive = Math.max(maxActive, active)
+		}
+		expect(maxActive).toBe(1)
+		expect(active).toBe(0)
 		const setup = await readReviewSetupState(outputDir)
 		for (const writer of ["spec", "standards", "operational"]) {
 			expect(setup?.worktrees.find((entry) => entry.worktree === writer)?.status).toBe("prepared")
@@ -1404,7 +1717,7 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 		const running = runReviewPanel(
 			runOptions(ctx, await target(), {
 				lenses: ["spec", "standards"],
-				concurrency: 1,
+				concurrency: 2,
 				signal: controller.signal,
 			}),
 		)
@@ -1807,6 +2120,68 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 		expect(JSON.stringify(followUp?.context.messages)).not.toContain("the orchestrator did not produce a change brief")
 		const request = JSON.parse(readFileSync(reviewPanelPaths(outputDir).reconciliationRequestPath, "utf8"))
 		expect(request.change_brief).toBe(brief)
+	})
+
+	it("keeps the cutoff brief when a late start_lenses write wins the lens worker race", async () => {
+		let specProfile: { toolNames?: readonly string[]; prompt: string } | undefined
+		const brief = "Stated source: scripted fixture intent. Preserve the pinned export contract; no non-goals stated."
+		const script: PanelScript = (call) => {
+			if (call.agent !== "orchestrator") return defaultScript(call)
+			if (call.turn === 1)
+				return { toolCalls: [{ name: "wait_for_results", arguments: { timeout_seconds: 1 } }], delayMs: 50 }
+			return nextOrchestratorStep({ ...call, turn: 1 })
+		}
+		const updateOrchestration = ReviewOrchestrationStore.prototype.updateOrchestration
+		let releaseCutoffWrite: (() => void) | undefined
+		const briefWritten = new Promise<void>((resolve) => {
+			releaseCutoffWrite = resolve
+		})
+		let heldCutoffWrite = false
+		vi.spyOn(ReviewOrchestrationStore.prototype, "updateOrchestration").mockImplementation(function (
+			this: ReviewOrchestrationStore,
+			mutator: (state: ReviewOrchestrationState) => void,
+		) {
+			const isCutoffWrite =
+				!heldCutoffWrite && this.setupState.cutoffFired === true && this.orchestrationState.changeBrief === undefined
+			if (!isCutoffWrite) {
+				const operation = updateOrchestration.call(this, mutator)
+				void operation.then(() => {
+					if (this.orchestrationState.changeBrief !== undefined) releaseCutoffWrite?.()
+				})
+				return operation
+			}
+			heldCutoffWrite = true
+			// The cutoff's own orchestration write lands after the late brief, so
+			// start_lenses wins the race to launch the lens workers.
+			return (async () => {
+				await briefWritten
+				return updateOrchestration.call(this, mutator)
+			})()
+		})
+		const { ctx } = await scriptedContext(script)
+		const result = await runReviewPanel(
+			runOptions(ctx, await target(), {
+				lenses: ["spec"],
+				deadline: Date.now() + 2000,
+				finalWriteHeadroomMs: 50,
+				reconciliationReserveMs: 0,
+				spawnAgent: ({ ctx: parent, type, prompt, options }) => {
+					if (options.description === "Review writer spec") {
+						specProfile = { toolNames: options.toolNames, prompt }
+					}
+					return runAgent(parent, type, prompt, options)
+				},
+			}),
+		)
+		expect(heldCutoffWrite).toBe(true)
+		expect(result.findings.length).toBeGreaterThan(0)
+		// The cutoff fired before the brief existed, so the lens it launched
+		// reviews without a brief even though a late brief was reported.
+		expect(specProfile?.prompt).toContain("purpose unclear")
+		expect(specProfile?.prompt).not.toContain(brief)
+		expect(specProfile?.prompt).toContain("This lens is read-only because its worktree could not be prepared")
+		// The late brief still serves follow-ups and reconciliation.
+		expect((await readReviewOrchestrationState(outputDir))?.changeBrief).toBe(brief)
 	})
 
 	it("keeps cutoff setup outcomes authoritative when a late start_lenses write finishes", async () => {
@@ -2385,6 +2760,37 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 		expect((await readReviewAgentMetrics(outputDir)).filter((metric) => metric.role === "orchestrator")).toHaveLength(1)
 	})
 
+	it("rejects a false pre_existing claim again when the repair is slow", async () => {
+		writeFileSync(join(repo, "added.ts"), "export const added = true\n")
+		git(repo, "add", "added.ts")
+		git(repo, "commit", "--amend", "--no-edit")
+		let rejections = 0
+		const { ctx } = await scriptedContext((call) => {
+			if (call.agent !== "orchestrator") {
+				if (call.turn > 1) return defaultScript(call)
+				const finding = { ...panelFinding("A regression."), path: "added.ts", line: 1, priority: "P1" }
+				return { toolCalls: [{ name: "submit_finding", arguments: finding }] }
+			}
+			return nextOrchestratorStep(call, {
+				beforeFinal: ({ context }, candidates) => {
+					rejections = context.messages.filter(
+						(message) => message.role === "toolResult" && message.toolName === "submit_reconciliation",
+					).length
+					if (rejections === 2) return undefined // give up, submit the honest "introduced" origin
+					const args = reconciliationArguments(candidates)
+					args.findings[0].triage.origin = "pre_existing"
+					return {
+						toolCalls: [{ name: "submit_reconciliation", arguments: args }],
+						delayMs: rejections === 1 ? 10_500 : 0,
+					}
+				},
+			})
+		})
+		const result = await runReviewPanel(runOptions(ctx, await target(), { lenses: ["spec"] }))
+		expect(rejections).toBe(2)
+		expect(result.summary.body).toContain("Verdict: Blocking issues found")
+	})
+
 	it("still runs lenses when the orchestrator stops before start_lenses", async () => {
 		const script: PanelScript = (call) =>
 			call.agent === "orchestrator" ? { text: "I answer in prose and stop." } : defaultScript(call)
@@ -2409,6 +2815,10 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 		expect((await readReviewOrchestrationState(outputDir))?.changeBrief).toContain("Fallback orchestration")
 		expect(result.findings).toHaveLength(1)
 		expect(result.state.reconciliation.status).toBe("fallback")
+		expect(result.summary.checks).toEqual({
+			status: "unknown",
+			reason: "No relevant-test outcome was reported before the review finished.",
+		})
 		expect((await readReviewSetupState(outputDir))?.worktrees.find((entry) => entry.worktree === "spec")).toMatchObject(
 			{
 				status: "unavailable",
@@ -2719,6 +3129,33 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 		expect(result.state.candidates[0]?.id).toBe("spec-1")
 	})
 
+	it("restores setup when no orchestration progress was persisted", async () => {
+		const { ctx } = await scriptedContext(defaultScript)
+		const reviewTarget = await target()
+		const selection = resolveReviewPanel({ lenses: ["spec"], concurrency: 1 })
+		await ReviewPanelStateStore.create(
+			createInitialPanelState(reviewTarget, selection, { lenses: ["spec"], all: false, concurrency: 1 }, outputDir),
+			outputDir,
+		)
+		let restored: ReviewPanelRestoredProgress | undefined
+
+		await wrapUpReviewPanel({
+			ctx,
+			pi: createExtensionApi().api,
+			outputDir,
+			rootDir: join(sandbox, "resume-setup-worktrees"),
+			execute: true,
+			onRestore: (update) => {
+				restored = update
+			},
+		})
+
+		expect(restored).toMatchObject({
+			progress: { phase: "setup" },
+			orchestration: { phase: "setup", followUps: [] },
+		})
+	})
+
 	it("resumes the persisted orchestrator session with durable candidates after a crash", async () => {
 		const { ctx, requests } = await scriptedContext(defaultScript)
 		await runReviewPanel(runOptions(ctx, await target(), { lenses: ["spec"] }))
@@ -2746,12 +3183,16 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 		let resumePrompt = ""
 		let resumePermissionMode: unknown
 		let resumeUserApprovals: unknown
+		let restored: ReviewPanelRestoredProgress | undefined
 		const resumed = await wrapUpReviewPanel({
 			ctx,
 			pi: createExtensionApi().api,
 			outputDir,
 			rootDir: join(sandbox, "resume-worktrees"),
 			execute: true,
+			onRestore: (update) => {
+				restored = update
+			},
 			spawnAgent: ({ ctx: parent, type, prompt, options }) => {
 				resumeDurations.push(options.maxDuration)
 				resumePrompt = prompt
@@ -2759,6 +3200,14 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 				resumeUserApprovals = options.userApprovals
 				return runAgent(parent, type, prompt, options)
 			},
+		})
+		expect(restored).toMatchObject({
+			progress: {
+				phase: "reconciling",
+				lenses: [{ id: "spec", status: "submitted", candidateCount: 1 }],
+				counts: { candidates: 1 },
+			},
+			orchestration: { phase: "reconciling", followUps: [] },
 		})
 		expect(resumed.findings).toHaveLength(1)
 		expect(resumed.state.scope.diff).toMatchObject({
@@ -2882,7 +3331,8 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 			expect.objectContaining({ id: "follow-up-1", status: "submitted" }),
 		])
 		const progressOrder: string[] = []
-		let restored: ReviewOrchestrationProgress | undefined
+		let restored: ReviewPanelRestoredProgress | undefined
+		let completed: ReviewOrchestrationProgress | undefined
 		const spawnAgent = vi.fn(() => {
 			throw new Error("A reusable wrap-up must not start an orchestrator")
 		})
@@ -2894,9 +3344,13 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 			rootDir: join(sandbox, "resume-reusable-worktrees"),
 			execute: true,
 			spawnAgent,
+			onRestore: (update) => {
+				restored = update
+				progressOrder.push("restore")
+			},
 			onOrchestrationProgress: (update) => {
 				if (update.phase !== "complete") return
-				restored = update
+				completed = update
 				progressOrder.push("orchestration:complete")
 			},
 			onProgress: (update) => {
@@ -2905,12 +3359,22 @@ describe("review orchestrator with real runner and scripted model", { timeout: 6
 		})
 
 		expect(spawnAgent).not.toHaveBeenCalled()
-		expect(restored).toEqual({
+		expect(restored).toMatchObject({
+			progress: {
+				phase: "reconciling",
+				lenses: [{ id: "spec", status: "submitted", candidateCount: 1 }],
+			},
+			orchestration: {
+				phase: "finalizing",
+				followUps: [{ id: "follow-up-1", status: "submitted", candidateCount: 1 }],
+			},
+		})
+		expect(completed).toEqual({
 			phase: "complete",
 			fallback: false,
 			followUps: [{ id: "follow-up-1", status: "submitted", candidateCount: 1 }],
 		})
-		expect(progressOrder).toEqual(["orchestration:complete", "panel:complete"])
+		expect(progressOrder).toEqual(["restore", "orchestration:complete", "panel:complete"])
 	})
 
 	it.each([

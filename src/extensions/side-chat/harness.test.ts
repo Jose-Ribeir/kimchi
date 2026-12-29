@@ -1,15 +1,18 @@
+import { InteractiveMode } from "@earendil-works/pi-coding-agent"
 import type { Component } from "@earendil-works/pi-tui"
 import { afterEach, describe, expect, it } from "vitest"
 import { frameBox, frameOf } from "../__mocks__/side-chat-host.js"
 import {
 	addCompositor,
 	addFocusGuard,
+	addKeyboardInterceptor,
 	addMouseInterceptor,
 	addWheelInterceptor,
 	applyCompositors,
 	applyFocusGuards,
 	type FocusReader,
 	installSideChatHarnessPatch,
+	interceptKeyboard,
 	interceptMouse,
 	interceptWheel,
 	isLeftPress,
@@ -34,6 +37,10 @@ describe("upstream compatibility", () => {
 	it("finds every private member it patches in the pinned upstream", () => {
 		expect(missingHarnessMembers()).toEqual([])
 		expect(installSideChatHarnessPatch()).toBe(true)
+	})
+
+	it("finds the method that sets the terminal title", () => {
+		expect(typeof Reflect.get(InteractiveMode.prototype, "updateTerminalTitle")).toBe("function")
 	})
 
 	it("installs once", () => {
@@ -109,7 +116,15 @@ describe("hooks", () => {
 		expect(interceptWheel(0, 0, -1)).toBe(false)
 	})
 
+	it("passes keyboard input through after its interceptor is removed", () => {
+		const remove = addKeyboardInterceptor(() => true)
+		expect(interceptKeyboard("pageUp")).toBe(true)
+		remove()
+		expect(interceptKeyboard("pageUp")).toBe(false)
+	})
+
 	it("passes events through when nothing is registered", () => {
+		expect(interceptKeyboard("pageUp")).toBe(false)
 		expect(interceptMouse(press(0))).toBe(false)
 		expect(interceptWheel(0, 0, 1)).toBe(false)
 		expect(applyCompositors(["x"], frameOf(1, 1, []), 1)).toEqual(["x"])

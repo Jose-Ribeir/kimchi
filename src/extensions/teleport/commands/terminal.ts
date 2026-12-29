@@ -22,15 +22,24 @@ export interface RunTerminalInternals {
 	_runChildWithTTYHandoff?: RunChildFn
 }
 
+export interface RunTerminalOptions extends RunTerminalInternals {
+	/** Lets another command keep its own name on the progress overlay. */
+	progressTitle?: string
+	/** The workspace name for the connecting and closing lines; the caller knows it, /terminal only has the ID. */
+	workspaceName?: string
+	/** Called just before ssh takes the terminal. */
+	onConnecting?: () => void
+}
+
 const USAGE_HINT = "Usage: /terminal <workspace>"
 const INTERACTIVE_ONLY = "/terminal needs the interactive terminal."
 
 export async function runTerminal(
 	rawArgs: string,
 	ctx: TeleportContext,
-	internals: RunTerminalInternals = {},
+	options: RunTerminalOptions = {},
 ): Promise<void> {
-	const runChild = internals._runChildWithTTYHandoff ?? runChildWithTTYHandoffImpl
+	const runChild = options._runChildWithTTYHandoff ?? runChildWithTTYHandoffImpl
 
 	const tokens = rawArgs.trim().split(/\s+/).filter(Boolean)
 	if (tokens.length > 1) {
@@ -67,7 +76,7 @@ export async function runTerminal(
 	const description = workspace.name ?? (basename(ctx.cwd) || "kimchi")
 
 	const progress = createTeleportProgress(ctx.ui, {
-		title: "Remote Session",
+		title: options.progressTitle ?? "Remote Session",
 		activityLabel: "Resuming remote workspace",
 	})
 	let creds: WorkspaceCredentials
@@ -77,9 +86,9 @@ export async function runTerminal(
 			creds = await authenticateWorkspace(workspaceId, ctx.credentials, description, { endpoint: ctx.endpoint })
 		} catch (err) {
 			if (err instanceof RemoteAuthError) {
-				refuse(ctx, `Authentication failed for ${workspaceId}: ${err.message}`)
+				refuse(ctx, `Authentication failed for ${workspaceId}: ${err.message}`, err)
 			}
-			refuse(ctx, authFailureMessage(err))
+			refuse(ctx, authFailureMessage(err), err)
 		}
 		progress.complete("Authenticated")
 
@@ -94,7 +103,7 @@ export async function runTerminal(
 				signal: ctx.signal,
 			})
 		} catch (err) {
-			refuse(ctx, `Sandbox never became ready: ${err instanceof Error ? err.message : String(err)}`)
+			refuse(ctx, `Sandbox never became ready: ${err instanceof Error ? err.message : String(err)}`, err)
 		}
 		progress.complete("Sandbox ready")
 	} finally {
@@ -131,7 +140,9 @@ export async function runTerminal(
 		...buildSshProxyEnv({ credentials: ctx.credentials }),
 	}
 
-	info(ctx, `Connecting to ${workspaceId.slice(0, 8)}…`)
+	const label = options.workspaceName ?? workspaceId.slice(0, 8)
+	info(ctx, `Connecting to ${label}…`)
+	options.onConnecting?.()
 	let code = 0
 	try {
 		code = await runChild({
@@ -144,9 +155,13 @@ export async function runTerminal(
 	} catch (err) {
 		refuse(ctx, `Failed to launch ssh: ${err instanceof Error ? err.message : String(err)}`)
 	}
-	// 130 (SIGINT) and 143 (SIGTERM) are the normal ways to leave an interactive
-	// shell (Ctrl-C / Ctrl-D), so don't warn on them — only on genuine failures.
-	if (code !== 0 && code !== 130 && code !== 143) {
+	// 130 (SIGINT) and 143 (SIGTERM) are normal ways to leave an interactive shell.
+	// The closing line replaces "Connecting to …" as the last line on screen.
+	if (code === 0 || code === 130 || code === 143) {
+		info(ctx, `Left ${label}.`)
+	} else if (code === 255) {
 		warn(ctx, `ssh exited with code ${code}.`)
+	} else {
+		info(ctx, `Left ${label} (exit ${code}).`)
 	}
 }

@@ -3,21 +3,22 @@ import type { ExtensionContext, ReadonlyFooterDataProvider, Theme } from "@earen
 import { hyperlink, visibleWidth } from "@earendil-works/pi-tui"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { StatusLineElementId } from "../config/status-line-config.js"
+import { testTheme } from "../extensions/__mocks__/theme.js"
 import * as AGENTS from "../extensions/agents/index.js"
 import { clearAutoRoutingState, setAutoRoutingState } from "../extensions/auto-model/state.js"
 import { setBillingStatusForTest } from "../extensions/billing/status.js"
-import * as FERMENT from "../extensions/ferment/index.js"
 import * as TAGS from "../extensions/tags.js"
-import type { Ferment } from "../ferment/types.js"
 import { __clearModelThinkingLevelsForTest, registerModelThinkingLevels } from "../models.js"
 import { setActiveAnchor } from "../shared/active-anchor.js"
 import { MEMORY_SAVED_STATUS_KEY, MEMORY_STATUS_KEY } from "./memory-status.js"
+import { remoteColors } from "./remote-badge.js"
 import {
 	branchAssistantUsageTotals,
 	buildContextCompact,
 	buildControlsLineSegments,
 	buildScriptPayload,
 	buildStatusLineSegments,
+	contextBarFilled,
 	entriesAssistantUsageTotals,
 	renderFittedLine,
 	type SegmentId,
@@ -26,6 +27,12 @@ import {
 	StatusLine,
 	StatusLineScript,
 } from "./status-line.js"
+
+let fermentV2Status: string | undefined
+
+afterEach(() => {
+	fermentV2Status = undefined
+})
 
 // ── Mock status-line-config.ts ───────────────────────────────────────────────
 // Controls which elements appear as pinned/hidden in each test.
@@ -134,6 +141,7 @@ function createMockStatusLineData(opts?: {
 	workBranch?: string
 }): ReadonlyFooterDataProvider {
 	const statuses = new Map<string, string>()
+	if (fermentV2Status) statuses.set("ferment-v2", fermentV2Status)
 	if (opts?.permissionsMode) statuses.set("permissions-mode", opts.permissionsMode)
 	if (opts?.permissionsWarning) statuses.set("permissions-warning", opts.permissionsWarning)
 	if (opts?.subagentWaiting) statuses.set("permission-subagent-wait", opts.subagentWaiting)
@@ -158,6 +166,7 @@ describe("work-tree segment", () => {
 			theme: createMockTheme(),
 			statusLineData: createMockStatusLineData({ workTree: ".worktrees/branch" }),
 		}
+
 		const segments = buildStatusLineSegments(context, new Set())
 		const segment = segments.find((segment) => segment.id === "work-tree")
 		expect(stripAnsi(segment?.text ?? "")).toBe("⎇ .worktrees/branch")
@@ -409,34 +418,15 @@ function stubPlatform(value: NodeJS.Platform): () => void {
 }
 
 /** Build a typed Ferment mock without `as unknown as` casts. */
-function createFermentMock(overrides?: Partial<Ferment>): Ferment {
-	return {
-		id: "f-1",
-		name: "my-ferment",
-		status: "running",
-		worktree: { path: "/test" },
-		scoping: {},
-		phases: [],
-		decisions: [],
-		memories: [],
-		createdAt: new Date().toISOString(),
-		updatedAt: new Date().toISOString(),
-		...overrides,
-	}
-}
-
-/** Mock an active "my-ferment" in the running state with a manual stop policy. */
 function mockActiveFerment(): void {
-	vi.spyOn(FERMENT, "getActiveFerment").mockReturnValue(createFermentMock())
-	vi.spyOn(FERMENT, "getFermentContinuationPolicy").mockReturnValue("manual")
+	fermentV2Status = "Ferment: my-ferment"
 }
 
 /** Shared setup for status-line behavioural tests. */
 function setupStatusLineTest(): { theme: Theme; restorePlatform: () => void } {
 	pinnedElements = []
 	vi.spyOn(AGENTS, "getActiveAgentCount").mockReturnValue(0)
-	vi.spyOn(FERMENT, "getActiveFerment").mockReturnValue(undefined)
-	vi.spyOn(FERMENT, "getCurrentPhaseIndex").mockReturnValue(undefined)
+	fermentV2Status = undefined
 	vi.spyOn(TAGS, "peekActiveTags").mockReturnValue([])
 	const theme = createMockTheme()
 	const restorePlatform = stubPlatform("darwin")
@@ -638,6 +628,7 @@ describe("compact-form builders", () => {
 			const seenSemantic: Array<[string, string]> = []
 			const ctx = {
 				...compactCtx,
+
 				accent: (s: string) => {
 					seenAccent.push(s)
 					return `[accent:${s}]`
@@ -713,8 +704,7 @@ describe("StatusLine behavioural acceptance at representative widths", () => {
 		const permissionsMode = "● default \x1b[2m→ shift+tab\x1b[0m"
 		statusLineData = createMockStatusLineData({ permissionsMode })
 		vi.spyOn(AGENTS, "getActiveAgentCount").mockReturnValue(0)
-		vi.spyOn(FERMENT, "getActiveFerment").mockReturnValue(undefined)
-		vi.spyOn(FERMENT, "getCurrentPhaseIndex").mockReturnValue(undefined)
+		fermentV2Status = undefined
 		vi.spyOn(TAGS, "peekActiveTags").mockReturnValue([])
 		// Curated thinking levels are process-global state shared with the
 		// registry-based selection — start each test from an empty registry.
@@ -798,6 +788,7 @@ describe("StatusLine behavioural acceptance at representative widths", () => {
 		withPinned(["thinking"], () => {
 			const { visible } = renderAt(160, { modelId: "minimax-m3", thinkingLevel: "high" })
 			expect(visible).toContain("thinking:on")
+
 			expect(visible).not.toContain("thinking:high")
 		})
 	})
@@ -855,10 +846,10 @@ describe("StatusLine behavioural acceptance at representative widths", () => {
 	})
 
 	it("with an active ferment, shows ferment when pinned", () => {
-		const ferment = createFermentMock()
-		vi.spyOn(FERMENT, "getActiveFerment").mockReturnValue(ferment)
-		vi.spyOn(FERMENT, "getCurrentPhaseIndex").mockReturnValue(undefined)
-		vi.spyOn(FERMENT, "getFermentContinuationPolicy").mockReturnValue("manual")
+		fermentV2Status = "Ferment: my-ferment"
+		vi.mocked(statusLineData.getExtensionStatuses).mockReturnValue(
+			new Map(statusLineData.getExtensionStatuses()).set("ferment-v2", "Ferment: my-ferment"),
+		)
 
 		withPinned(["ferment"], () => {
 			// Ferment shows on the right (pinned) when active.
@@ -872,10 +863,10 @@ describe("StatusLine behavioural acceptance at representative widths", () => {
 	})
 
 	it("keeps permissions and model first even when persisted settings pin them", () => {
-		const ferment = createFermentMock()
-		vi.spyOn(FERMENT, "getActiveFerment").mockReturnValue(ferment)
-		vi.spyOn(FERMENT, "getCurrentPhaseIndex").mockReturnValue(undefined)
-		vi.spyOn(FERMENT, "getFermentContinuationPolicy").mockReturnValue("manual")
+		fermentV2Status = "Ferment: my-ferment"
+		vi.mocked(statusLineData.getExtensionStatuses).mockReturnValue(
+			new Map(statusLineData.getExtensionStatuses()).set("ferment-v2", "Ferment: my-ferment"),
+		)
 
 		withPinned(["permissions", "model"], () => {
 			const { visible } = renderAt(200)
@@ -897,8 +888,7 @@ describe("StatusLine segment coverage", () => {
 	beforeEach(() => {
 		theme = createMockTheme()
 		vi.spyOn(AGENTS, "getActiveAgentCount").mockReturnValue(0)
-		vi.spyOn(FERMENT, "getActiveFerment").mockReturnValue(undefined)
-		vi.spyOn(FERMENT, "getCurrentPhaseIndex").mockReturnValue(undefined)
+		fermentV2Status = undefined
 		vi.spyOn(TAGS, "peekActiveTags").mockReturnValue([])
 		restorePlatform = stubPlatform("darwin")
 	})
@@ -1118,6 +1108,7 @@ describe("StatusLine segment coverage", () => {
 						scopeId: "owner",
 						budgetLimitUsd: "2000.000000",
 						totalSpendUsd: "274.594050",
+
 						providerBudgets: [],
 					},
 				],
@@ -1184,8 +1175,7 @@ describe("StatusLine info line", () => {
 	beforeEach(() => {
 		theme = createMockTheme()
 		vi.spyOn(AGENTS, "getActiveAgentCount").mockReturnValue(0)
-		vi.spyOn(FERMENT, "getActiveFerment").mockReturnValue(undefined)
-		vi.spyOn(FERMENT, "getCurrentPhaseIndex").mockReturnValue(undefined)
+		fermentV2Status = undefined
 		vi.spyOn(TAGS, "peekActiveTags").mockReturnValue([])
 	})
 
@@ -1317,8 +1307,7 @@ describe("StatusLine regression tests", () => {
 	beforeEach(() => {
 		theme = createMockTheme()
 		vi.spyOn(AGENTS, "getActiveAgentCount").mockReturnValue(0)
-		vi.spyOn(FERMENT, "getActiveFerment").mockReturnValue(undefined)
-		vi.spyOn(FERMENT, "getCurrentPhaseIndex").mockReturnValue(undefined)
+		fermentV2Status = undefined
 		vi.spyOn(TAGS, "peekActiveTags").mockReturnValue([])
 		restorePlatform = stubPlatform("darwin")
 	})
@@ -1372,8 +1361,7 @@ describe("status line pinning", () => {
 		theme = createMockTheme()
 		pinnedElements = []
 		vi.spyOn(AGENTS, "getActiveAgentCount").mockReturnValue(0)
-		vi.spyOn(FERMENT, "getActiveFerment").mockReturnValue(undefined)
-		vi.spyOn(FERMENT, "getCurrentPhaseIndex").mockReturnValue(undefined)
+		fermentV2Status = undefined
 		vi.spyOn(TAGS, "peekActiveTags").mockReturnValue([])
 		restorePlatform = stubPlatform("darwin")
 	})
@@ -1482,7 +1470,7 @@ describe("status line pinning", () => {
 	it("pinned-first ordering: permissions pinned, agents not → unpinned agents appear left of pinned permissions", () => {
 		withPinned(["permissions"], () => {
 			vi.spyOn(AGENTS, "getActiveAgentCount").mockReturnValue(2) // agents now visible
-			vi.spyOn(FERMENT, "getActiveFerment").mockReturnValue(undefined)
+			fermentV2Status = undefined
 			const permissionsMode = "● default \x1b[2m→ shift+tab\x1b[0m"
 			const sl = new StatusLine(createMockContext(), theme, createMockStatusLineData({ permissionsMode }))
 			const visible = stripAnsi(sl.render(200)[0])
@@ -1495,7 +1483,7 @@ describe("status line pinning", () => {
 	it("pinned and unpinned segments are separated by ' · '", () => {
 		withPinned(["permissions"], () => {
 			vi.spyOn(AGENTS, "getActiveAgentCount").mockReturnValue(2)
-			vi.spyOn(FERMENT, "getActiveFerment").mockReturnValue(undefined)
+			fermentV2Status = undefined
 			const sl = new StatusLine(createMockContext(), theme, createMockStatusLineData({ permissionsMode: "● default" }))
 			const visible = stripAnsi(sl.render(200)[0])
 			// Should contain exactly one · between pinned (permissions) and unpinned (agents, model, etc.)
@@ -1598,6 +1586,7 @@ describe("status line priority shedding", () => {
 			vi.spyOn(TAGS, "peekActiveTags").mockReturnValue(["env:prod"])
 			vi.spyOn(AGENTS, "getActiveAgentCount").mockReturnValue(2)
 			const visible = renderVisible(66, { percent: 50 })
+
 			expect(visible).not.toContain("env:prod")
 			expect(visible).not.toContain("↑0 ↓0")
 			expect(visible).toContain("2 agents")
@@ -1724,6 +1713,10 @@ describe("script controls line (statusLine.command path)", () => {
 
 	function controlsLine(width: number): { raw: string; visible: string } {
 		const data = createMockStatusLineData({ permissionsMode })
+		if (fermentV2Status)
+			vi.mocked(data.getExtensionStatuses).mockReturnValue(
+				new Map(data.getExtensionStatuses()).set("ferment-v2", fermentV2Status),
+			)
 		const segments = buildControlsLineSegments({ ctx: createMockContext(), theme, statusLineData: data })
 		const raw = renderFittedLine(segments, width, theme)
 		return { raw, visible: stripAnsi(raw) }
@@ -1758,13 +1751,14 @@ describe("script controls line (statusLine.command path)", () => {
 
 	it("narrow width: sheds budget, credits, and ferment before the model", () => {
 		setTestBilling()
-		mockActiveFerment()
+
+		fermentV2Status = "Ferment: my-ferment"
 		const { raw, visible } = controlsLine(60)
 
 		expect(visibleWidth(raw)).toBeLessThanOrEqual(60)
 		expect(visible).toContain("● default")
 		expect(visible).toContain("claude-opus-4-6")
-		expect(visible).not.toContain("my-ferment")
+		expect(visible).toContain("Ferment: my-ferment")
 		expect(visible).not.toContain("Credits")
 		expect(visible).not.toContain("Budget:")
 	})
@@ -1862,5 +1856,218 @@ describe("StatusLine narrow-terminal width invariant", () => {
 				}
 			}
 		})
+	})
+})
+
+describe("remote workspace badge", () => {
+	const permissionsMode = "● default \x1b[2m→ shift+tab\x1b[0m"
+
+	beforeEach(() => {
+		vi.spyOn(AGENTS, "getActiveAgentCount").mockReturnValue(0)
+		vi.spyOn(TAGS, "peekActiveTags").mockReturnValue([])
+		__clearModelThinkingLevelsForTest()
+	})
+
+	afterEach(() => {
+		vi.restoreAllMocks()
+		vi.unstubAllEnvs()
+		pinnedElements = []
+	})
+
+	function render(width: number): string {
+		const sl = new StatusLine(
+			createMockContext({ percent: 12 }),
+			testTheme,
+			createMockStatusLineData({ permissionsMode }),
+		)
+		const lines = sl.render(width)
+		return lines[lines.length - 1]
+	}
+
+	function segmentIds(): SegmentId[] {
+		return buildStatusLineSegments(
+			{
+				ctx: createMockContext({ percent: 12 }),
+				theme: testTheme,
+				statusLineData: createMockStatusLineData({ permissionsMode }),
+			},
+			new Set<SegmentId>(["context"]),
+		).map((s) => s.id)
+	}
+
+	describe("not in a sandbox", () => {
+		beforeEach(() => {
+			vi.stubEnv("KIMCHI_SANDBOX", "")
+		})
+
+		it("adds no segment", () => {
+			expect(segmentIds()).not.toContain("remote")
+		})
+
+		it("ignores the workspace name and adds no segment", () => {
+			vi.stubEnv("KIMCHI_WORKSPACE_NAME", "QA Fix 1")
+			expect(segmentIds()).not.toContain("remote")
+			expect(stripAnsi(render(120))).not.toContain("QA Fix 1")
+		})
+
+		it("keeps the status line as it was at 120, 80 and 40 columns", () => {
+			expect(stripAnsi(render(120))).toMatchInlineSnapshot(
+				`"● default → shift+tab · claude-opus-4-6 → ctrl+p · ██░░░░░░░░░░░░░░ 12% ctx                               / for commands"`,
+			)
+			expect(stripAnsi(render(80))).toMatchInlineSnapshot(
+				`"● default → shift+tab · claude-opus-4-6 → ctrl+p · 12% ctx        / for commands"`,
+			)
+			expect(stripAnsi(render(40))).toMatchInlineSnapshot(`"● default · claude-opus-4-6 · 12% ctx"`)
+		})
+	})
+
+	describe("in a sandbox", () => {
+		beforeEach(() => {
+			vi.stubEnv("KIMCHI_SANDBOX", "1")
+		})
+
+		const separators = (line: string) => stripAnsi(line).split(" · ").length
+
+		it("leads with REMOTE WORKSPACE on the remote colors at 120 columns", () => {
+			const line = render(120)
+			expect(stripAnsi(line).startsWith(" REMOTE WORKSPACE  · ● default → shift+tab · claude-opus-4-6")).toBe(true)
+			expect(line.startsWith(`${remoteColors(testTheme).bg}${remoteColors(testTheme).fg}`)).toBe(true)
+			expect(visibleWidth(line)).toBe(120)
+			expect(segmentIds()[0]).toBe("remote")
+		})
+
+		it("shortens to REMOTE before any other segment sheds", () => {
+			const full = separators(render(200))
+			let width = 200
+			while (width > 1 && stripAnsi(render(width)).includes("WORKSPACE")) width--
+			const line = stripAnsi(render(width))
+			expect(line.startsWith(" REMOTE  · ")).toBe(true)
+			expect(separators(render(width))).toBe(full)
+		})
+
+		it.each([40, 20, 10])("keeps REMOTE first at %i columns", (width) => {
+			const line = render(width)
+			// At 10 columns the core segments overflow and the existing tail cut ends the line in "...".
+			expect(stripAnsi(line).startsWith(" REMOTE")).toBe(true)
+			expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+		})
+
+		it("sheds other segments, not REMOTE, at 40 columns", () => {
+			// The core segments still overflow, so the line is cut at the right edge.
+			expect(stripAnsi(render(40))).toBe(" REMOTE  · ● default · claude-opus-4-...")
+		})
+
+		it("stays first when the user pinned segments", () => {
+			pinnedElements = ["context", "tags"]
+			vi.spyOn(TAGS, "peekActiveTags").mockReturnValue(["env:dev"])
+			expect(stripAnsi(render(160)).startsWith(" REMOTE WORKSPACE  · ")).toBe(true)
+		})
+
+		describe("with a workspace name", () => {
+			it("shows REMOTE WORKSPACE · <name> on the remote colors at 120 columns", () => {
+				vi.stubEnv("KIMCHI_WORKSPACE_NAME", "QA Fix 1")
+				const line = render(120)
+				expect(stripAnsi(line).startsWith(" REMOTE WORKSPACE · QA Fix 1  · ● default → shift+tab")).toBe(true)
+				expect(line.startsWith(`${remoteColors(testTheme).bg}${remoteColors(testTheme).fg}`)).toBe(true)
+				expect(visibleWidth(line)).toBe(120)
+			})
+
+			it("trims spaces around the name", () => {
+				vi.stubEnv("KIMCHI_WORKSPACE_NAME", "  QA Fix 1  ")
+				expect(stripAnsi(render(120)).startsWith(" REMOTE WORKSPACE · QA Fix 1  · ")).toBe(true)
+			})
+
+			it("keeps a name of exactly 24 characters whole", () => {
+				const name = "a".repeat(24)
+				vi.stubEnv("KIMCHI_WORKSPACE_NAME", name)
+				expect(stripAnsi(render(120)).startsWith(` REMOTE WORKSPACE · ${name}  · `)).toBe(true)
+			})
+
+			it("cuts a 40-character name to 24 columns with …", () => {
+				vi.stubEnv("KIMCHI_WORKSPACE_NAME", "b".repeat(40))
+				const line = stripAnsi(render(120))
+				expect(line.startsWith(` REMOTE WORKSPACE · ${"b".repeat(23)}…  · `)).toBe(true)
+				expect(line).not.toContain("b".repeat(24))
+			})
+
+			it("shows today's text for a whitespace-only name", () => {
+				vi.stubEnv("KIMCHI_WORKSPACE_NAME", "   ")
+				expect(stripAnsi(render(120)).startsWith(" REMOTE WORKSPACE  · ● default → shift+tab")).toBe(true)
+			})
+
+			it("shows today's text for an empty name", () => {
+				vi.stubEnv("KIMCHI_WORKSPACE_NAME", "")
+				expect(stripAnsi(render(120)).startsWith(" REMOTE WORKSPACE  · ● default → shift+tab")).toBe(true)
+			})
+
+			it("keeps the compact form REMOTE at 40 columns", () => {
+				vi.stubEnv("KIMCHI_WORKSPACE_NAME", "QA Fix 1")
+				expect(stripAnsi(render(40))).toBe(" REMOTE  · ● default · claude-opus-4-...")
+			})
+
+			it("does not push core segments off at 80 columns with a long name", () => {
+				vi.stubEnv("KIMCHI_WORKSPACE_NAME", "c".repeat(40))
+				const line = render(80)
+				const plain = stripAnsi(line)
+				expect(visibleWidth(line)).toBeLessThanOrEqual(80)
+				expect(plain.startsWith(" REMOTE")).toBe(true)
+				expect(plain).toContain("default")
+				expect(plain).toContain("claude-opus-4-6")
+				expect(plain).toContain("12% ctx")
+			})
+
+			it("shortens to REMOTE before any other segment sheds", () => {
+				vi.stubEnv("KIMCHI_WORKSPACE_NAME", "QA Fix 1")
+				const full = separators(render(200))
+				let width = 200
+				while (width > 1 && stripAnsi(render(width)).includes("QA Fix 1")) width--
+				expect(stripAnsi(render(width)).startsWith(" REMOTE  · ")).toBe(true)
+				// The full badge has its own " · " before the name, so one fewer split is expected.
+				expect(separators(render(width))).toBe(full - 1)
+			})
+		})
+
+		it("leads the script controls line too", () => {
+			const segs = buildControlsLineSegments({
+				ctx: createMockContext(),
+				theme: testTheme,
+				statusLineData: createMockStatusLineData({ permissionsMode }),
+			})
+			expect(segs[0].id).toBe("remote")
+		})
+	})
+})
+
+describe("christmas candy-cane context bar", () => {
+	afterEach(() => {
+		delete process.env.KIMCHI_XMAS
+	})
+
+	it("stripes red and white during the season", () => {
+		process.env.KIMCHI_XMAS = "on"
+		const theme = createMockTheme()
+		const bar = contextBarFilled(theme as Theme, 5)
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI assertions on real SGR output
+		const reds = bar.match(/\x1b\[38;(?:2;211;47;47|5;196)m/g)?.length ?? 0
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI assertions on real SGR output
+		const whites = bar.match(/\x1b\[38;(?:2;245;245;245|5;231)m/g)?.length ?? 0
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI assertions on real SGR output
+		const greens = bar.match(/\x1b\[38;2;74;150;125m|\x1b\[38;5;35m/g)?.length ?? 0
+		expect(reds).toBe(3) // even indices 0, 2, 4
+		expect(whites).toBe(2) // odd indices 1, 3
+		expect(greens).toBe(0)
+	})
+
+	it("stays success-green outside the season", () => {
+		process.env.KIMCHI_XMAS = "off"
+		const theme = createMockTheme()
+		const bar = contextBarFilled(theme as Theme, 5)
+		// The theme's own success color (the mock's \\x1b[39m fallback) wraps a
+		// solid run of blocks — no red/white stripes anywhere.
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI assertions on real SGR output
+		expect(bar).not.toMatch(/\x1b\[38;(?:2;211;47;47|5;196)m/)
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI assertions on real SGR output
+		expect(bar).not.toMatch(/\x1b\[38;(?:2;245;245;245|5;231)m/)
+		expect(bar).toContain("█".repeat(5))
 	})
 })

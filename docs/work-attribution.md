@@ -112,7 +112,6 @@ Other cases use these rules:
 | New session with no matching saved work | Creates a new ID. |
 | Reopen a session | Restores its current ID. |
 | Create a local child or branch the conversation | Inherits the parent's ID when the child is created, or the ID at the branch point. |
-| Resume a saved Ferment | Uses the Ferment's saved ID before inference. **Leave paused** keeps the current ID. |
 | Choose explicitly | `/work <plan path>` selects that plan's work unless it belongs to another account or repository; `/work new` creates separate work in the same chat. `/work` shows the current ID, PR links and lookup errors. |
 
 Kimchi does not search other worktrees by filename. One work can span several sessions; one session can contribute to several works.
@@ -205,7 +204,7 @@ Linked worktrees share a `repository` path pointing to Git's common directory (u
 
 Failed background Git comparisons remain eligible for a later scan. Attribution diagnostics stay off the terminal, including when debug is enabled. Launch with `NODE_DEBUG=kimchi:work-attribution kimchi` to save them in `~/.config/kimchi/harness/logs/work-attribution.log`. A failed ancestry lookup stays unresolved; only Git's explicit “not an ancestor” result counts as a non-match.
 
-While the TUI is active, console output from extensions and dependencies goes to `~/.config/kimchi/harness/logs/tui.log`. The file is private and starts over at 1 MiB. Normal console output returns when the terminal stops, including for an external editor or crash. Plain CLI and Studio output are unchanged.
+While the TUI is active, console output from extensions and dependencies goes to `~/.config/kimchi/harness/logs/tui.log`. The file is private and starts over at 1 MiB. Normal console output returns when the terminal stops, including for an external editor or crash. Plain CLI and Studio output are unchanged. In Studio and other ACP clients, notices Kimchi keeps off the screen are written to `~/.config/kimchi/harness/logs/acp.log`, with the same size limit.
 
 **During a Bash call**
 
@@ -366,7 +365,7 @@ All paths below are inside the agent directory.
 | `work-attribution/objects/<repository hash>/` | Kimchi's own Git object store of native edit text kept for `file-hunks` matching. Nothing is deleted by age; it grows by one object per distinct edited content, without copies of the committed version an edit starts from. |
 | `pr-cost-reporting/ledger.db`: `pr-checks` bookkeeping note | When each recorded repository and commit was last checked for a PR or MR, including unchanged results. A restart keeps the schedule. Kimchi updates the note only when it changes and drops entries for unrecorded commits or checks more than a day old. A retained `work-attribution/pr-checks.json` supplies the initial cache only when the note is absent; Kimchi leaves that file untouched. |
 
-- Each plan record has `path` for the editable file, `snapshotPath` for its retained version and `contentHash` to detect changes. Plans produced by an attributed tool also name its `requestId`. If saving the retained copy fails, Kimchi shows a warning and leaves the local plan usable. Naming or pasting that plan later then does not continue its work or confirm its producing input; `/work <plan path>` still selects it.
+- Each plan record has `path` for the editable file, `snapshotPath` for its retained version and `contentHash` to detect changes. Plans produced by an attributed tool also name its `requestId`. If saving the retained copy fails, Kimchi logs the failure and leaves the local plan usable. Naming or pasting that plan later then does not continue its work or confirm its producing input; `/work <plan path>` still selects it.
 - Native capture commits the source record, translation intent and summary update in one SQLite transaction. A failed write rolls back rather than leaving a half-recorded event.
 - A missing or version-invalid projection is rebuilt from stored capture records; the authority and pending outbox are preserved. Cost calculations read the authority rather than stale legacy summary files.
 - Import cursors retain file identity, consumed byte offset and boundary hash. Repeated imports preserve original hashes, avoid replaying duplicate old records over newer state, and do not delete the source files. A failed transaction leaves its cursor unchanged.
@@ -522,9 +521,37 @@ Saved records can be recalculated offline. An air-gapped client still needs actu
 
 The footer and Ferment budgets have different token scopes. Ferment V2 counts parent turns, while children and evaluation have their own requests. Local model rates can be zero even for billed requests. The work total uses the API's charged USD, including the price components already included in each returned total.
 
+## Where the matching runs
+
+The matching and upload described above normally run in a separate process, off the thread that handles typing. Before each round of matching, the session itself briefly takes the ledger's write lock; if another Kimchi process is writing at that moment, this can pause typing for up to a quarter of a second. The installed `kimchi` binary starts that process itself, from the worker file shipped in its `share/kimchi/bridge/lib` folder, and stops it when the session ends. There is nothing to configure: when Cost per PR is on, the worker does this work; when it is off, nothing runs.
+
+Kimchi does the work inside its own process instead only in a run from source, in the e2e inline seam, or when the ledger's write lock could not be taken for a reason other than a busy ledger. In those cases the work can delay typing, as it did before the worker existed. The result is the same either way. An installed binary whose worker cannot be used does not do the work in its own process; see below.
+
+After each pass, the process holding the reconciliation lease writes `work-attribution/worker-status.json` in the agent directory. The file records which process wrote it, whether reconciliation used the worker, ran inline, or was deferred, and why, the live worker's pid and build, and when the last pass finished. `/pr-reporting status` shows this in a `Reconciliation` row. `/pr-reporting status` and `/work` warn when no reconciliation pass has finished for three minutes.
+
+A source run, the e2e inline seam, or a ledger that cannot grant a writer epoch reconciles in the session (`inline`). An installed binary whose worker is missing, belongs to another release, fails to start, or crashes three times in fifteen minutes does not: running a pass on the input thread is the stall the worker removes. It records `deferred` with the reason and skips the pass. Durable results already in the ledger keep displaying while passes are deferred, and the stale-data warning appears after three minutes.
+
+What happens next depends on the reason:
+
+- A worker that failed to start or crashed repeatedly is retried on the first scheduled pass after a delay of 30 seconds, then 60, doubling up to 10 minutes. The delay resets when a worker pass completes. Because the delay is measured from the failure and passes are scheduled every 30 seconds, the first retry usually lands on the second scheduled pass.
+- A missing, mismatched or unpinned worker file is checked again on every scheduled pass. It recovers once the install is complete (for example after an update finishes). If it never does, the install needs repair: the status row keeps saying the session is waiting for the worker.
+
+`lastPassOutcome` is `canceled` for a deferred pass: no pass ran to its end, and `lastPassAt` keeps the time of the last pass that did.
+
+The worker's health is kept once per Kimchi process, not per agent directory, because it depends on the installed binary and its worker file. Its state moves like this:
+
+| Event | Effect |
+|---|---|
+| Start or handshake failure | disabled, delay doubles (30 s start, 10 min cap) |
+| Third crash within fifteen minutes | disabled, delay doubles |
+| First scheduled pass after the delay | enabled again, crash window cleared, the delay is kept |
+| A worker pass completes | delay resets to zero |
+
 ## Turning Cost per PR off
 
 Cost per PR is listed in `/resources` like other built-in extensions and is on by default. Disabling it there, or with `kimchi resources disable extensions.cost-per-pr`, takes effect at the next start: Kimchi records no work, looks up no PRs, shows no `/work` or PR/MR status and uploads no PR cost reports. Other extensions stop recording work at once. Records already saved stay on disk.
+
+An organizational `FORCE_ON` on this resource also mandates detailed PR reporting over an explicit local opt-out, independently of Agent telemetry policy. `FORCE_OFF` suppresses it. Neither lock rewrites the saved `prReporting` preference; that preference applies again after the lock is relaxed. Soft ON/OFF defaults leave the choice with the user.
 
 ## What still needs work
 

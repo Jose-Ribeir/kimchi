@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import type { ExtensionAPI, ExtensionContext, InputEvent } from "@earendil-works/pi-coding-agent"
-import { getActiveFerment } from "../ferment/index.js"
+import { logTuiNotice } from "../../tui-console.js"
 import { trackSurveyAnswered, trackSurveyDismissed, trackSurveyShown, trySessionId } from "../telemetry/index.js"
 import {
 	hasInitialSurveyBeenSeen,
@@ -68,7 +68,7 @@ export default function surveysExtension(options: SurveysExtensionOptions = {}) 
 					),
 			})
 				.catch((err: unknown) => {
-					ctx.ui.notify(`Survey failed: ${err instanceof Error ? err.message : String(err)}`, "warning")
+					logTuiNotice(`survey failed: ${err instanceof Error ? err.message : String(err)}`)
 				})
 				.then((shown) => {
 					if (shown) {
@@ -86,13 +86,6 @@ export default function surveysExtension(options: SurveysExtensionOptions = {}) 
 			pendingSurveyTrigger = undefined
 		})
 
-		pi.on("tool_execution_end", (event) => {
-			const e = event as { toolName?: string; isError?: boolean }
-			if (e.toolName === "complete_ferment" && e.isError !== true) {
-				requestSurveyAfterAgent("ferment_completed")
-			}
-		})
-
 		pi.on("input", (event) => {
 			if (isStandardCodingUserPrompt(event)) {
 				standardCodingPromptCount += 1
@@ -108,7 +101,6 @@ export default function surveysExtension(options: SurveysExtensionOptions = {}) 
 
 function isStandardCodingUserPrompt(event: InputEvent): boolean {
 	if (event.source !== "interactive" && event.source !== "rpc") return false
-	if (getActiveFerment() !== undefined) return false
 	const text = event.text.trimStart()
 	return text.length > 0 && !text.startsWith("/")
 }

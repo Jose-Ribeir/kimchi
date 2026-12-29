@@ -1,7 +1,9 @@
 import { ServerResponse } from "node:http"
 import type { AgentToolResult, ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent"
 import type { Component } from "@earendil-works/pi-tui"
+import { logTuiNotice } from "../../tui-console.js"
 import { oauthErrorHtml, oauthSuccessHtml } from "../../utils/oauth-page.js"
+import { shouldLogSuppressedMcpNotification, shouldSuppressMcpNotification } from "./notification-policy.js"
 
 const ADAPTER_PAGE_MARKER = '<main class="card">'
 const KIMCHI_APP_MARKER = '<span class="app">kimchi</span>'
@@ -219,6 +221,11 @@ function createBrandedMcpUi(ui: ExtensionUIContext): ExtensionUIContext {
 			}
 			if (property === "notify" || property === "select" || property === "confirm" || property === "input") {
 				return (...args: unknown[]) => {
+					const message = args[0]
+					if (property === "notify" && typeof message === "string" && shouldSuppressMcpNotification(message)) {
+						if (shouldLogSuppressedMcpNotification(message)) logTuiNotice(message)
+						return
+					}
 					const brandedArgs = args.map((arg) =>
 						typeof arg === "string"
 							? brandMcpAdapterText(arg)

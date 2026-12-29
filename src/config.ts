@@ -6,6 +6,14 @@ import type { RetrySettings } from "@earendil-works/pi-coding-agent"
 import type { ReportingConsentSnapshot } from "@getkimchi/kimchi-bridge/reconcile"
 import { defaultAgentDir, HARNESS_SKILLS_REL } from "./agent-dir.js"
 import { readJson, writeJson } from "./config/json.js"
+import { PERMISSION_MODE_MIGRATION_KEY, PERMISSION_MODE_MIGRATION_VERSION } from "./extensions/permissions/constants.js"
+import {
+	type CustomReviewLensConfigEntry,
+	type CustomReviewLensSource,
+	parseCustomReviewLensConfigEntry,
+} from "./extensions/review-panel/custom-lenses.js"
+import { REVIEW_LENSES } from "./extensions/review-panel/lenses.js"
+import { COLLAPSE_WORK_MIGRATION_KEY, COLLAPSE_WORK_MIGRATION_VERSION } from "./extensions/work-collapse-settings.js"
 import { isProjectScopeAllowed } from "./project-scope-trust.js"
 import {
 	DEFAULT_REGION,
@@ -29,12 +37,22 @@ const KIMCHI_CONFIG_PATH = resolve(homedir(), ".config", "kimchi", "config.json"
 
 let startupApiKey: string | undefined
 
+// Process-local retirement mark for the launch CLI `--api-key`: set by
+// forgetRuntimeApiKey, cleared by a fresh explicit capture. Purely local —
+// no key material is stored here (see extractCliApiKey for the launch key).
+let runtimeApiKeyRetired = false
+
 /**
  * Retain the launch-time override privately, then strip it from process.env.
  * Bash tools and MCP servers inherit that environment; leaving the key there
  * can expose it through tool output. Do not persist it over the saved login.
+ *
+ * A newly supplied key is deliberate re-authentication: it clears the
+ * retirement mark a previous forgetRuntimeApiKey set, so the launch-key
+ * replay guard stops treating this process's key as detached.
  */
 export function captureApiKeyFromEnvironment(): string | undefined {
+	if (process.env.KIMCHI_API_KEY) runtimeApiKeyRetired = false
 	startupApiKey = process.env.KIMCHI_API_KEY || startupApiKey
 	delete process.env.KIMCHI_API_KEY
 	return startupApiKey
@@ -42,6 +60,50 @@ export function captureApiKeyFromEnvironment(): string | undefined {
 
 export function getEnvironmentApiKey(): string | undefined {
 	return startupApiKey || process.env.KIMCHI_API_KEY || undefined
+}
+
+/**
+ * True once forgetRuntimeApiKey detached this process's startup key and no
+ * fresh capture has re-supplied one. The runtime API-key guard consults this
+ * bit so a post-logout `/new` (or `/resume` / `/fork`) factory replay of the
+ * launch CLI `--api-key` cannot re-attach the detached key.
+ */
+export function isRuntimeApiKeyRetired(): boolean {
+	return runtimeApiKeyRetired
+}
+
+/**
+ * Forget the API key captured into this process at startup — the value taken
+ * from `--api-key`/`KIMCHI_API_KEY` by captureApiKeyFromEnvironment().
+ *
+ * This is local, in-process detachment only:
+ * - It does not delete the saved login from config.json (see clearApiKey
+ *   for that) and does not persist the captured key anywhere.
+ * - It does not centrally revoke the key on any server: the key may be
+ *   user-managed and shared across devices, and there is no authorized
+ *   revocation API for it.
+ * - The user's parent shell environment is not modified. Only this
+ *   process's own copies are dropped: the captured startup value and — for
+ *   an embedded/child process that inherited KIMCHI_API_KEY without ever
+ *   running captureApiKeyFromEnvironment() — the live process.env variable
+ *   itself, so a later getter call cannot rehydrate the stale key.
+ *
+ * A later process restart (or fresh capture) with an explicitly supplied key
+ * intentionally authenticates again; explicit re-authentication is a user
+ * action, not something logout is expected to prevent.
+ */
+export function forgetRuntimeApiKey(): void {
+	startupApiKey = undefined
+	// Mark the launch key retired so the runtime API-key guard suppresses any
+	// upstream factory replay of the launch CLI `--api-key` after logout.
+	runtimeApiKeyRetired = true
+	// Uncaptured inherited key defense: a caller that never ran
+	// captureApiKeyFromEnvironment() (an embedded runtime, a spawned child
+	// with KIMCHI_API_KEY in its environment) would otherwise keep reading
+	// the stale key straight from process.env. Delete this process's variable
+	// too; a later explicit captureApiKeyFromEnvironment() can still cache a
+	// newly supplied key.
+	delete process.env.KIMCHI_API_KEY
 }
 
 export type ApiKeySource = "environment" | "config"
@@ -113,8 +175,9 @@ export interface SearchStrategyConfig {
 
 export interface OnboardingConfig {
 	sessionModeWizardSeenAt?: string
+	tmuxKeyboardWarningSeenAt?: string
+	tmuxKeyboardWarningSeenText?: string
 	hideSessionModeDialog?: boolean
-	teleportHelpSeenAt?: string
 	studioOnboardingSeenAt?: string
 	claudeCodeInstructionsNoticeSeenAt?: string
 }
@@ -174,9 +237,9 @@ export function upgradeLegacyRetrySettings(retry: unknown): RetrySettings | unde
  * This is the explicit, visible default set for new users: once the file
  * exists these values are never rewritten (see the `ensure*` helpers below,
  * which only fill gaps for files predating a given key). `collapseWork` is
- * seeded as `"off"` so a fresh install shows "Collapse work: off" in
- * settings.json and in the `/settings` panel; readers already fall back to
- * `"off"` when the key is absent, so this only makes the default explicit.
+ * left unset on purpose, so it follows the reader default and a later change
+ * of that default reaches the user. The migration markers mean a brand-new
+ * file is never touched by the collapseWork or permission-mode migration.
  */
 export function firstRunSettingsDefaults(): Record<string, unknown> {
 	return {
@@ -186,7 +249,8 @@ export function firstRunSettingsDefaults(): Record<string, unknown> {
 		// `retry.provider.timeoutMs`) can't corrupt the shared defaults.
 		retry: structuredClone(RETRY_DEFAULTS),
 		hideThinkingBlock: true,
-		collapseWork: "off",
+		[COLLAPSE_WORK_MIGRATION_KEY]: COLLAPSE_WORK_MIGRATION_VERSION,
+		[PERMISSION_MODE_MIGRATION_KEY]: PERMISSION_MODE_MIGRATION_VERSION,
 	}
 }
 
@@ -297,6 +361,13 @@ export function normalizeTuiTimezone(value: unknown): string | undefined {
 	}
 }
 
+export interface ReviewConfig {
+	/** Config-keyed custom lenses; invalid entries retain their validation error for --lens selection. */
+	lenses: Record<string, CustomReviewLensConfigEntry>
+	/** Structural errors that cannot be attributed to one lens key. */
+	errors: string[]
+}
+
 export interface KimchiConfig {
 	apiKey: string
 	agentConfigDir: string
@@ -343,6 +414,8 @@ export interface KimchiConfig {
 	 * the user's language (see src/extensions/prompt-construction/system-prompt.ts).
 	 */
 	language?: string
+	/** Custom review lenses from global and trusted project config. Project entries win by key. */
+	review?: ReviewConfig
 }
 
 /** Longest accepted `language` value — a name or code, never a paragraph of instructions. */
@@ -428,7 +501,34 @@ export function readApiKeyFromConfigFile(configPath: string = KIMCHI_CONFIG_PATH
 	}
 }
 
-function readConfigExtras(configPath: string): {
+function parseReviewConfig(value: unknown, source: CustomReviewLensSource): ReviewConfig | undefined {
+	if (value === undefined) return undefined
+	if (value === null || typeof value !== "object" || Array.isArray(value)) {
+		return { lenses: {}, errors: [`${source} config review must be an object.`] }
+	}
+	const raw = value as Record<string, unknown>
+	const errors = Object.keys(raw)
+		.filter((field) => field !== "lenses")
+		.map((field) => `${source} config review has unknown field ${JSON.stringify(field)}.`)
+	if (raw.lenses === undefined) return errors.length ? { lenses: {}, errors } : undefined
+	if (raw.lenses === null || typeof raw.lenses !== "object" || Array.isArray(raw.lenses)) {
+		errors.push(`${source} config review.lenses must be an object keyed by lens ID.`)
+		return { lenses: {}, errors }
+	}
+	const reservedIds = REVIEW_LENSES.map((lens) => lens.id)
+	const lenses = Object.fromEntries(
+		Object.entries(raw.lenses).map(([id, entry]) => [
+			id,
+			parseCustomReviewLensConfigEntry(id, entry, source, reservedIds),
+		]),
+	)
+	return { lenses, errors }
+}
+
+function readConfigExtras(
+	configPath: string,
+	source: CustomReviewLensSource = "global",
+): {
 	apiKey?: string
 	llmEndpoint?: string
 	region?: RegionId
@@ -445,6 +545,7 @@ function readConfigExtras(configPath: string): {
 	memoryExtraction?: { model?: string }
 	tui?: TuiConfig
 	language?: string
+	review?: ReviewConfig
 } {
 	try {
 		const raw = readFileSync(configPath, "utf-8")
@@ -570,6 +671,7 @@ function readConfigExtras(configPath: string): {
 		// Pinned reply language. Invalid values (non-string, empty, multi-line,
 		// over-long) are ignored so the prompt falls back to mirroring the user.
 		const language = normalizeLanguageSetting(parsed.language)
+		const review = parseReviewConfig(parsed.review, source)
 
 		return {
 			apiKey,
@@ -588,6 +690,7 @@ function readConfigExtras(configPath: string): {
 			memoryExtraction,
 			tui,
 			language,
+			review,
 		}
 	} catch {
 		return {}
@@ -649,9 +752,15 @@ function parseOnboardingConfig(value: unknown): OnboardingConfig | undefined {
 		typeof raw.sessionModeWizardSeenAt === "string" && raw.sessionModeWizardSeenAt.length > 0
 			? raw.sessionModeWizardSeenAt
 			: undefined
+	const tmuxKeyboardWarningSeenAt =
+		typeof raw.tmuxKeyboardWarningSeenAt === "string" && raw.tmuxKeyboardWarningSeenAt.length > 0
+			? raw.tmuxKeyboardWarningSeenAt
+			: undefined
+	const tmuxKeyboardWarningSeenText =
+		typeof raw.tmuxKeyboardWarningSeenText === "string" && raw.tmuxKeyboardWarningSeenText.length > 0
+			? raw.tmuxKeyboardWarningSeenText
+			: undefined
 	const hideSessionModeDialog = typeof raw.hideSessionModeDialog === "boolean" ? raw.hideSessionModeDialog : undefined
-	const teleportHelpSeenAt =
-		typeof raw.teleportHelpSeenAt === "string" && raw.teleportHelpSeenAt.length > 0 ? raw.teleportHelpSeenAt : undefined
 	const studioOnboardingSeenAt =
 		typeof raw.studioOnboardingSeenAt === "string" && raw.studioOnboardingSeenAt.length > 0
 			? raw.studioOnboardingSeenAt
@@ -663,8 +772,9 @@ function parseOnboardingConfig(value: unknown): OnboardingConfig | undefined {
 
 	return {
 		...(sessionModeWizardSeenAt ? { sessionModeWizardSeenAt } : {}),
+		...(tmuxKeyboardWarningSeenAt ? { tmuxKeyboardWarningSeenAt } : {}),
+		...(tmuxKeyboardWarningSeenText ? { tmuxKeyboardWarningSeenText } : {}),
 		...(hideSessionModeDialog !== undefined ? { hideSessionModeDialog } : {}),
-		...(teleportHelpSeenAt ? { teleportHelpSeenAt } : {}),
 		...(studioOnboardingSeenAt ? { studioOnboardingSeenAt } : {}),
 		...(claudeCodeInstructionsNoticeSeenAt ? { claudeCodeInstructionsNoticeSeenAt } : {}),
 	}
@@ -777,7 +887,7 @@ export function readTelemetryConfig(configPath?: string): TelemetryConfig {
 function readProjectConfigExtras(projectPath: string): ReturnType<typeof readConfigExtras> {
 	const projectPermWarning = checkConfigFilePermissions(projectPath)
 	if (projectPermWarning) console.warn(projectPermWarning)
-	return readConfigExtras(projectPath)
+	return readConfigExtras(projectPath, "project")
 }
 
 /**
@@ -795,15 +905,17 @@ function readProjectConfigExtras(projectPath: string): ReturnType<typeof readCon
  * The project tier is gated on project trust (src/project-scope-trust.ts):
  * while the session cwd is untrusted, .kimchi/config.json is not read at
  * all, so a cloned repo cannot set the LLM endpoint, API key, skill paths,
- * or search behavior until the folder is trusted.
+ * search behavior, or custom review lenses until the folder is trusted.
+ * Passing includeProject: false skips that tier even when trusted; manifest
+ * reviews use it so only global custom lenses are eligible.
  *
  * For mcpSearch, a shallow merge is performed: project config overrides
- * individual keys, but global fills in any missing keys.
- * For all other fields, project config completely replaces global.
+ * individual keys, but global fills in any missing keys. Custom review lenses
+ * merge by config key. For all other fields, project config completely replaces global.
  *
  * Returns `apiKey: ""` when no API key is present in the environment or config.
  */
-export function loadConfig(options?: { configPath?: string; cwd?: string }): KimchiConfig {
+export function loadConfig(options?: { configPath?: string; cwd?: string; includeProject?: boolean }): KimchiConfig {
 	// Read global config
 	const globalConfigPath = options?.configPath ?? KIMCHI_CONFIG_PATH
 	const globalPermWarning = checkConfigFilePermissions(globalConfigPath)
@@ -815,9 +927,10 @@ export function loadConfig(options?: { configPath?: string; cwd?: string }): Kim
 	// anything else the harness acts on.
 	const projectCwd = options?.cwd ?? process.cwd()
 	const projectPath = resolve(projectCwd, ".kimchi", "config.json")
-	const projectExtras = isProjectScopeAllowed(projectCwd) ? readProjectConfigExtras(projectPath) : {}
+	const projectExtras =
+		options?.includeProject !== false && isProjectScopeAllowed(projectCwd) ? readProjectConfigExtras(projectPath) : {}
 
-	// Merge: project wins for scalars; shallow merge for mcpSearch.
+	// Merge: project wins for scalars and same-key review lenses; shallow merge for mcpSearch.
 	const extras = {
 		apiKey: projectExtras.apiKey ?? globalExtras.apiKey,
 		llmEndpoint: projectExtras.llmEndpoint ?? globalExtras.llmEndpoint,
@@ -832,6 +945,13 @@ export function loadConfig(options?: { configPath?: string; cwd?: string }): Kim
 		memoryExtraction: projectExtras.memoryExtraction ?? globalExtras.memoryExtraction,
 		tui: projectExtras.tui ?? globalExtras.tui,
 		language: resolvePinnedLanguage(projectExtras.language, globalExtras.language),
+		review:
+			globalExtras.review === undefined && projectExtras.review === undefined
+				? undefined
+				: {
+						lenses: { ...globalExtras.review?.lenses, ...projectExtras.review?.lenses },
+						errors: [...(globalExtras.review?.errors ?? []), ...(projectExtras.review?.errors ?? [])],
+					},
 	}
 
 	// Region is account-level, so only the global config may set it.
@@ -865,6 +985,7 @@ export function loadConfig(options?: { configPath?: string; cwd?: string }): Kim
 		memoryExtraction: extras.memoryExtraction,
 		tui: extras.tui,
 		language: extras.language,
+		review: extras.review,
 	}
 }
 
@@ -1192,6 +1313,31 @@ export function writeSessionModeWizardSeenAt(seenAt: string, configPath?: string
 	})
 }
 
+export function readTmuxKeyboardWarningSeenAt(configPath?: string): string | undefined {
+	return readConfigExtras(configPath ?? KIMCHI_CONFIG_PATH).onboarding?.tmuxKeyboardWarningSeenAt
+}
+
+export function readTmuxKeyboardWarningSeenText(configPath?: string): string | undefined {
+	return readConfigExtras(configPath ?? KIMCHI_CONFIG_PATH).onboarding?.tmuxKeyboardWarningSeenText
+}
+
+export function writeTmuxKeyboardWarningSeenAt(seenAt: string, seenText: string, configPath?: string): void {
+	const path = configPath ?? KIMCHI_CONFIG_PATH
+	updateConfigFile(
+		path,
+		(raw) => {
+			const onboarding =
+				raw.onboarding && typeof raw.onboarding === "object" && !Array.isArray(raw.onboarding)
+					? { ...(raw.onboarding as Record<string, unknown>) }
+					: {}
+			onboarding.tmuxKeyboardWarningSeenAt = seenAt
+			onboarding.tmuxKeyboardWarningSeenText = seenText
+			raw.onboarding = onboarding
+		},
+		{ strictJson: true },
+	)
+}
+
 export function readStudioOnboardingSeenAt(configPath?: string): string | undefined {
 	return readConfigExtras(configPath ?? KIMCHI_CONFIG_PATH).onboarding?.studioOnboardingSeenAt
 }
@@ -1201,17 +1347,6 @@ export function writeStudioOnboardingSeenAt(seenAt: string, configPath?: string)
 
 	updateOnboardingConfig(path, (onboarding) => {
 		onboarding.studioOnboardingSeenAt = seenAt
-	})
-}
-
-export function readTeleportHelpSeenAt(configPath?: string): string | undefined {
-	return readConfigExtras(configPath ?? KIMCHI_CONFIG_PATH).onboarding?.teleportHelpSeenAt
-}
-
-export function writeTeleportHelpSeenAt(seenAt: string, configPath?: string): void {
-	const path = configPath ?? KIMCHI_CONFIG_PATH
-	updateOnboardingConfig(path, (onboarding) => {
-		onboarding.teleportHelpSeenAt = seenAt
 	})
 }
 
@@ -1420,6 +1555,56 @@ function parseSync(value: unknown): PrReportingSync | undefined {
 		legacy,
 		legacyVersion: typeof legacyVersion === "number" ? legacyVersion : null,
 	}
+}
+
+/** Temporary organization enforcement, stored apart from the user's saved PR-reporting preference. */
+export interface PrReportingPolicy {
+	protocol: 1
+	enforcement: "on" | "off"
+	previous: PrReportingConsent
+}
+
+export function readPrReportingPolicy(configPath?: string): { policy?: PrReportingPolicy; invalid: boolean } {
+	const path = configPath ?? KIMCHI_CONFIG_PATH
+	try {
+		const raw = readJson(path)
+		const candidate = raw.prReportingPolicy
+		if (candidate === undefined) return { invalid: false }
+		if (typeof candidate !== "object" || candidate === null || Array.isArray(candidate)) return { invalid: true }
+		const policy = candidate as Record<string, unknown>
+		const enforcement = policy.enforcement
+		const previous = policy.previous
+		if (policy.protocol !== 1 || (enforcement !== "on" && enforcement !== "off") || !isConsent(previous))
+			return { invalid: true }
+		return { policy: { protocol: 1, enforcement, previous }, invalid: false }
+	} catch (error) {
+		console.error(`kimchi: could not read PR reporting policy from ${path}: ${configErrorMessage(error)}`)
+		return { invalid: true }
+	}
+}
+
+export function writePrReportingPolicy(
+	enforcement: PrReportingPolicy["enforcement"],
+	previous: PrReportingConsent,
+	configPath?: string,
+): void {
+	updateConfigFile(
+		configPath ?? KIMCHI_CONFIG_PATH,
+		(raw) => {
+			raw.prReportingPolicy = { protocol: 1, enforcement, previous } satisfies PrReportingPolicy
+		},
+		{ strictJson: true },
+	)
+}
+
+export function clearPrReportingPolicy(configPath?: string): void {
+	updateConfigFile(
+		configPath ?? KIMCHI_CONFIG_PATH,
+		(raw) => {
+			raw.prReportingPolicy = undefined
+		},
+		{ strictJson: true },
+	)
 }
 
 interface ConflictFallbackEntry {
@@ -1795,46 +1980,6 @@ export function clearApiKey(configPath?: string): void {
 		},
 		{ createIfMissing: false },
 	)
-}
-
-export const TELEPORT_COMPACT_HINT_ENABLED_DEFAULT = true
-
-/**
- * Whether the pre-teleport compaction hint is enabled (`teleport.compactHint.enabled`
- * in the config file).
- * Missing/invalid values or unreadable/corrupt files fall back to enabled.
- */
-export function readTeleportCompactHintEnabled(configPath?: string): boolean {
-	const path = configPath ?? KIMCHI_CONFIG_PATH
-	try {
-		const raw = readFileSync(path, "utf-8")
-		const parsed = JSON.parse(raw)
-		const enabled = parsed?.teleport?.compactHint?.enabled
-		return typeof enabled === "boolean" ? enabled : TELEPORT_COMPACT_HINT_ENABLED_DEFAULT
-	} catch {
-		return TELEPORT_COMPACT_HINT_ENABLED_DEFAULT
-	}
-}
-
-/**
- * Set `teleport.compactHint.enabled` in the config file, preserving sibling
- * keys in the compactHint section, the teleport section, and the file.
- */
-export function writeTeleportCompactHintEnabled(enabled: boolean, configPath?: string): void {
-	const path = configPath ?? KIMCHI_CONFIG_PATH
-	updateConfigFile(path, (raw) => {
-		const teleport =
-			raw.teleport && typeof raw.teleport === "object" && !Array.isArray(raw.teleport)
-				? { ...(raw.teleport as Record<string, unknown>) }
-				: {}
-		const compactHint =
-			teleport.compactHint && typeof teleport.compactHint === "object" && !Array.isArray(teleport.compactHint)
-				? { ...(teleport.compactHint as Record<string, unknown>) }
-				: {}
-		compactHint.enabled = enabled
-		teleport.compactHint = compactHint
-		raw.teleport = teleport
-	})
 }
 
 /**

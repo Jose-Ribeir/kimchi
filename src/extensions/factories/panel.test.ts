@@ -1,10 +1,16 @@
 import { stripVTControlCharacters } from "node:util"
-import { visibleWidth } from "@earendil-works/pi-tui"
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui"
 import { afterEach, expect, it, vi } from "vitest"
-import { factoryRuns } from "../__mocks__/factory-runs.js"
+import {
+	coordinationFactoryRuns,
+	factoryCatalogFixture,
+	factoryRuns,
+	runtimeConfigFixture,
+} from "../__mocks__/factory-runs.js"
 import { testTheme } from "../__mocks__/theme.js"
 import type { Action, Detail, FactoryClient } from "./client.js"
-import { FactoriesPanel } from "./panel.js"
+import { NotAPersonError } from "./client.js"
+import { FactoriesPanel, type FactoriesPanelClient } from "./panel.js"
 
 const waiting: Detail = {
 	id: "test-run-1",
@@ -46,8 +52,9 @@ const stopped: Detail = {
 	},
 }
 
-function fixture(rows: Detail[] = [waiting, stopped]) {
+function fixture(rows: Detail[] = [waiting, stopped], extra?: Partial<FactoriesPanelClient>) {
 	const list = vi.fn<FactoryClient["list"]>(async () => ({ runs: [...rows], nextCursor: "" }))
+	const count = vi.fn<FactoryClient["count"]>(async () => rows.length)
 	const get = vi.fn(async (id: string) => {
 		const row = rows.find((r) => r.id === id)
 		if (!row) throw new Error("Run not found")
@@ -57,9 +64,10 @@ function fixture(rows: Detail[] = [waiting, stopped]) {
 	const answer = vi.fn(async (_choice: Action, _run: Detail, _note?: string) => "Recorded by the reviewer.")
 	const screen = { requestRender: vi.fn(), terminal: { rows: 40 } }
 	const done = vi.fn()
-	const view = new FactoriesPanel(screen, testTheme, { list, get, step, answer }, done)
-	const text = (width = 95) => stripVTControlCharacters(view.render(width).join("\n"))
-	return { list, get, step, answer, screen, view, text, done }
+	const view = new FactoriesPanel(screen, testTheme, { list, count, get, step, answer, ...extra }, done)
+	// The search row carries the cursor of the focused field, so its sequences go too.
+	const text = (width = 95) => stripTerminalSequences(stripVTControlCharacters(view.render(width).join("\n")))
+	return { list, count, get, step, answer, screen, view, text, done }
 }
 afterEach(() => vi.useRealTimers())
 
@@ -472,6 +480,40 @@ it("closes during a send without resubmitting or reading the closed panel", asyn
 	expect(f.get).toHaveBeenCalledTimes(2)
 })
 
+it("keeps the server's reply when search or scope keys are pressed during a send", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	let finish!: (value: string) => void
+	f.answer.mockReturnValueOnce(
+		new Promise((resolve) => {
+			finish = resolve
+		}),
+	)
+	f.view.handleInput("a")
+	await vi.waitFor(() => expect(f.text()).toContain("n / Esc  Cancel"))
+	f.view.handleInput("y")
+	for (const key of ["s", "/", "x"]) f.view.handleInput(key)
+	finish("The server did not confirm the answer.")
+	await vi.waitFor(() => expect(f.text()).toContain("The server did not confirm the answer."))
+	expect(f.text()).toContain("Mine · 2 runs")
+	expect(f.text()).not.toContain("/  x")
+	expect(f.list.mock.calls.map(([, scope]) => scope)).toEqual(["mine"])
+})
+
+it("closes on Esc during a send instead of clearing the applied search", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	f.view.handleInput("/")
+	for (const ch of "TASK-1") f.view.handleInput(ch)
+	f.view.handleInput("\r")
+	f.answer.mockReturnValueOnce(new Promise(() => {}))
+	f.view.handleInput("a")
+	await vi.waitFor(() => expect(f.text()).toContain("n / Esc  Cancel"))
+	f.view.handleInput("y")
+	f.view.handleInput("\x1b")
+	expect(f.done).toHaveBeenCalledOnce()
+})
+
 it("keeps a selection made while refreshing if the new list still contains it", async () => {
 	const f = fixture()
 	await f.view.refresh()
@@ -626,7 +668,7 @@ it("shows when older runs are outside the list in both views", async () => {
 	f.view.handleInput("m")
 	expect(f.list).toHaveBeenCalledTimes(3)
 	await vi.waitFor(() => expect(f.text()).toContain(stopped.task))
-	expect(f.list).toHaveBeenLastCalledWith({ runs: [waiting], nextCursor: "older" })
+	expect(f.list).toHaveBeenLastCalledWith({ runs: [waiting], nextCursor: "older" }, "mine")
 	expect(f.text()).not.toContain("load older runs")
 })
 
@@ -669,7 +711,7 @@ it("ignores m during a refresh and then uses the fresh cursor", async () => {
 	await vi.waitFor(() => expect(f.text()).toContain(stopped.task))
 	expect(f.text()).not.toContain(waiting.task)
 	f.view.handleInput("m")
-	expect(f.list).toHaveBeenLastCalledWith({ runs: [stopped], nextCursor: "fresh" })
+	expect(f.list).toHaveBeenLastCalledWith({ runs: [stopped], nextCursor: "fresh" }, "mine")
 })
 
 it.each([waiting, stopped])("offers inspection only for an API key on $task", async (row) => {
@@ -739,4 +781,595 @@ it("resets submitting when selection changes while a submission is in flight", a
 	// Panel must not be wedged in submitting=true: navigation keys work again.
 	f.view.handleInput("j")
 	await vi.waitFor(() => expect(f.text()).toContain(`› ${stopped.task}`))
+})
+
+it("answers coordination requests, opens board events and browses the catalog tab", async () => {
+	const [coordinator, child] = coordinationFactoryRuns()
+	const req = child.requests?.[0]
+	if (!req) throw new Error("expected request")
+	const declineOnlyChild: Detail = {
+		...child,
+		requests: [{ ...req, allowed_responses: ["decline"] }],
+	}
+	const answerCoordination = vi.fn<FactoryClient["answerCoordination"]>(async () => "Recorded decline · now.")
+	const listFactories = vi.fn<FactoryClient["listFactories"]>(async () => factoryCatalogFixture())
+	const getRuntimeConfig = vi.fn<FactoryClient["getRuntimeConfig"]>(async () => runtimeConfigFixture())
+	const f = fixture([coordinator, declineOnlyChild], { answerCoordination, listFactories, getRuntimeConfig })
+
+	await f.view.refresh()
+	expect(f.text(80)).toContain("[a] Approve repo")
+	expect(f.text(80)).toContain("[d] Decline repo")
+	expect(f.text(80)).toContain("[b] Board")
+
+	f.view.handleInput("b")
+	expect(f.text(80)).toContain("Needs shared UI schema in web-app.")
+	f.view.handleInput("\x1b")
+
+	// Move to decline-only child flow: Approve repo is blocked; Decline repo works with optional note.
+	f.view.handleInput("j")
+	await vi.waitFor(() => expect(f.text(80)).toContain("[d] Decline repo"))
+	expect(f.text(80)).not.toContain("[a] Approve repo")
+	f.view.handleInput("a")
+	f.view.handleInput("y")
+	expect(answerCoordination).not.toHaveBeenCalled()
+
+	f.view.handleInput("d")
+	await vi.waitFor(() => expect(f.text(80)).toContain("Decline repo web-app?"))
+	f.view.handleInput("e")
+	for (const ch of "keep here") f.view.handleInput(ch)
+	f.view.handleInput("\r")
+	expect(f.text(80)).toContain("Note  keep here")
+	f.view.handleInput("y")
+	await vi.waitFor(() => expect(answerCoordination).toHaveBeenCalledOnce())
+	expect(answerCoordination.mock.calls).toEqual([[child.id, req.id, "decline", "keep here"]])
+
+	// Tab to Full flow, then Catalog, and return to Runs.
+	f.view.handleInput("k")
+	await vi.waitFor(() => expect(f.text(80)).toContain("Role  org coordinator"))
+	f.view.handleInput("\t")
+	expect(f.text(80)).toContain("Flows  2")
+	expect(f.text(80)).toContain("Recent board")
+	f.view.handleInput("\t")
+	await vi.waitFor(() => expect(f.text(80)).toContain("Linear ENG, Jira TASK"))
+	expect(f.text(80)).toContain("scope: organization")
+	expect(listFactories).toHaveBeenCalledOnce()
+	expect(getRuntimeConfig).toHaveBeenCalledOnce()
+	expect(f.view.render(80).every((line) => visibleWidth(line) <= 80)).toBe(true)
+
+	f.view.handleInput("\t")
+	expect(f.text(80)).toContain("› ENG-42")
+})
+
+it("invalidates cached child run details after coordinator answer and clears stale settings on failed refresh", async () => {
+	const [coordinator, child] = coordinationFactoryRuns()
+	const freshCoord: Detail = { ...coordinator, requests: [] }
+	const freshChild: Detail = { ...child, requests: [], attention: undefined, status: "running" }
+	const answerCoordination = vi.fn<FactoryClient["answerCoordination"]>(async () => "Recorded approve · now.")
+	const listFactories = vi.fn<FactoryClient["listFactories"]>(async () => factoryCatalogFixture())
+	const getRuntimeConfig = vi
+		.fn<FactoryClient["getRuntimeConfig"]>()
+		.mockResolvedValueOnce(runtimeConfigFixture())
+		.mockRejectedValueOnce(new Error("Runtime settings request failed."))
+
+	const f = fixture([coordinator, child], { answerCoordination, listFactories, getRuntimeConfig })
+	f.get.mockImplementation(async (id) => {
+		if (id === coordinator.id) return answerCoordination.mock.calls.length ? freshCoord : coordinator
+		if (id === child.id) return answerCoordination.mock.calls.length ? freshChild : child
+		throw new Error("Run not found")
+	})
+
+	// Cache child detail first, then move back to coordinator and answer its coordination request.
+	await f.view.refresh()
+	f.view.handleInput("j")
+	await vi.waitFor(() => expect(f.text(80)).toContain("[a] Approve repo"))
+	f.view.handleInput("k")
+	await vi.waitFor(() => expect(f.text(80)).toContain("Role  org coordinator"))
+	f.view.handleInput("a")
+	await vi.waitFor(() => expect(f.text(80)).toContain("Asking flow  api"))
+	f.view.handleInput("y")
+	await vi.waitFor(() => expect(answerCoordination).toHaveBeenCalledOnce())
+
+	// Navigating back to child must re-fetch rather than serving stale cached actions.
+	f.view.handleInput("j")
+	await vi.waitFor(() => expect(f.get.mock.calls.filter(([id]) => id === child.id)).toHaveLength(2))
+	expect(f.text(80)).not.toContain("[a] Approve repo")
+	expect(f.text(80)).not.toContain("[d] Decline repo")
+
+	// Open Catalog (loads settings), then Ctrl+R when getRuntimeConfig fails: stale settings must clear and error must render.
+	f.view.handleInput("\t")
+	f.view.handleInput("\t")
+	await vi.waitFor(() => expect(f.text(80)).toContain("scope: organization"))
+	f.view.handleInput("\x12")
+	await vi.waitFor(() => expect(f.text(80)).toContain("Runtime settings request failed."))
+	expect(f.text(80)).not.toContain("scope: organization")
+})
+
+it("evicts cached details and refreshes when a list refresh happens during an in-flight coordination write", async () => {
+	const [coordinator, child] = coordinationFactoryRuns()
+	const freshCoord: Detail = { ...coordinator, requests: [] }
+	const freshChild: Detail = { ...child, requests: [], attention: undefined, status: "running" }
+	let committed = false
+	let resolveWrite!: (value: string) => void
+	const answerCoordination = vi.fn<FactoryClient["answerCoordination"]>(
+		() =>
+			new Promise((resolve) => {
+				resolveWrite = (value) => {
+					committed = true
+					resolve(value)
+				}
+			}),
+	)
+
+	const f = fixture([coordinator, child], { answerCoordination })
+	f.list.mockImplementation(async () => ({
+		runs: committed ? [freshCoord, freshChild] : [coordinator, child],
+		nextCursor: "",
+	}))
+	f.get.mockImplementation(async (id) => {
+		if (id === coordinator.id) return committed ? freshCoord : coordinator
+		if (id === child.id) return committed ? freshChild : child
+		throw new Error("Run not found")
+	})
+
+	await f.view.refresh()
+	f.view.handleInput("a")
+	await vi.waitFor(() => expect(f.text(80)).toContain("Approve repo web-app?"))
+	f.view.handleInput("y")
+	await vi.waitFor(() => expect(answerCoordination).toHaveBeenCalledOnce())
+
+	// A refresh while the write is in flight bumps selectionVersion and caches pre-write snapshots.
+	await f.view.refresh()
+	expect(f.text(80)).toContain("Add repository web-app?")
+
+	// Completing the write after selectionVersion changed must clear stale cache and refresh fresh state.
+	resolveWrite("Recorded approve · now.")
+	await vi.waitFor(() => expect(f.text(80)).not.toContain("Add repository web-app?"))
+	expect(f.text(80)).not.toContain("[a] Approve repo")
+	expect(f.text(80)).not.toContain("Recorded approve · now.")
+
+	// Switching to child must also fetch post-write state instead of stale cached actions.
+	f.view.handleInput("j")
+	await vi.waitFor(() => expect(f.get.mock.calls.some(([id]) => id === child.id)).toBe(true))
+	expect(f.text(80)).not.toContain("[a] Approve repo")
+	expect(f.text(80)).not.toContain("[d] Decline repo")
+})
+
+const stoppedAtThree: Detail = {
+	...stopped,
+	allowed_actions: [
+		{ action: "restart" },
+		{ action: "continue", next_stage: "verify", stages: ["verify", "build", "plan"] },
+	],
+}
+
+it("continues a stopped run from a chosen stage and keeps start over as the second action", async () => {
+	const f = fixture([stoppedAtThree])
+	await f.view.refresh()
+	expect(f.text()).toMatch(/\[c\] Continue\s+\[r\] Restart/)
+	f.view.handleInput("c")
+	await vi.waitFor(() => expect(f.text()).toContain("Start a new run at verify, keeping the work done so far?"))
+	f.view.handleInput("j")
+	f.view.handleInput("j")
+	f.view.handleInput("j")
+	f.view.handleInput("k")
+	await vi.waitFor(() => expect(f.text()).toContain("Start a new run at build, keeping the work done so far?"))
+	f.view.handleInput("y")
+	await vi.waitFor(() => expect(f.answer).toHaveBeenCalledWith("continue", stoppedAtThree, "", "build"))
+	expect(f.answer).toHaveBeenCalledTimes(1)
+})
+
+it("keeps the picked stage when the run check finishes after the pick", async () => {
+	const f = fixture([stoppedAtThree])
+	await f.view.refresh()
+	f.view.handleInput("c")
+	f.view.handleInput("j")
+	await vi.waitFor(() => expect(f.get).toHaveBeenCalled())
+	await vi.waitFor(() => expect(f.text()).not.toContain("Checking"))
+	expect(f.text()).toContain("Start a new run at build, keeping the work done so far?")
+})
+
+it("ignores confirm until the newly picked stage has been rendered", async () => {
+	const f = fixture([stoppedAtThree])
+	await f.view.refresh()
+	f.view.handleInput("c")
+	await vi.waitFor(() => expect(f.text()).toContain("at verify"))
+	f.view.handleInput("j")
+	f.view.handleInput("y")
+	expect(f.answer).not.toHaveBeenCalled()
+	await vi.waitFor(() => expect(f.text()).toContain("at build"))
+	f.view.handleInput("y")
+	await vi.waitFor(() => expect(f.answer).toHaveBeenCalledWith("continue", stoppedAtThree, "", "build"))
+	expect(f.answer).toHaveBeenCalledTimes(1)
+})
+
+it("keeps Continue on c and moves Checks to x when both are offered", async () => {
+	const withChecks: Detail = { ...stoppedAtThree, pending_approval: waiting.pending_approval }
+	const f = fixture([withChecks])
+	await f.view.refresh()
+	expect(f.text()).toContain("[x] Checks")
+	f.view.handleInput("x")
+	await vi.waitFor(() => expect(f.text()).toContain("unit"))
+	f.view.handleInput("\x1b")
+	f.view.handleInput("c")
+	await vi.waitFor(() => expect(f.text()).toContain("Start a new run at verify"))
+})
+
+it("starts over without a stage", async () => {
+	const f = fixture([stoppedAtThree])
+	await f.view.refresh()
+	f.view.handleInput("r")
+	await vi.waitFor(() => expect(f.text()).toContain("from the beginning"))
+	f.view.handleInput("y")
+	await vi.waitFor(() => expect(f.answer).toHaveBeenCalledWith("restart", stoppedAtThree, ""))
+})
+
+it("filters the run list as the search is typed", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	expect(f.text()).toContain("2 runs")
+	f.view.handleInput("/")
+	for (const ch of "TASK-1") f.view.handleInput(ch)
+	expect(f.text()).toContain("1 of 2 runs")
+	expect(f.text()).toContain("› TASK-1")
+	expect(f.text()).not.toContain("TASK-2")
+})
+
+it("keeps the search open while typing and closes it on Enter", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	f.view.handleInput("/")
+	expect(f.text()).toContain("task, title, flow, stage or status")
+	for (const ch of "TASK-1") f.view.handleInput(ch)
+	expect(f.text()).toContain("/  TASK-1")
+	// Enter leaves the field; the status line shows the query that stays applied.
+	f.view.handleInput("\r")
+	expect(f.text()).toContain('Mine · 1 of 2 runs matches "TASK-1"')
+	expect(f.text()).not.toContain("/  TASK-1")
+	expect(f.text()).toContain("› TASK-1")
+	expect(f.text()).not.toContain("TASK-2")
+})
+
+it("clears the query and closes the field with one Esc", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	f.view.handleInput("/")
+	for (const ch of "TASK-1") f.view.handleInput(ch)
+	expect(f.text()).not.toContain("TASK-2")
+	f.view.handleInput("\x1b")
+	expect(f.text()).toContain("Mine · 2 runs")
+	expect(f.text()).toContain("› TASK-1")
+	expect(f.text()).not.toContain("task, title, flow, stage or status")
+	expect(f.done).not.toHaveBeenCalled()
+	// The field is closed and no query is applied, so Esc closes the panel.
+	f.view.handleInput("\x1b")
+	expect(f.done).toHaveBeenCalledOnce()
+})
+
+it("clears an applied query with Esc before Esc closes the panel", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	f.view.handleInput("/")
+	for (const ch of "TASK-1") f.view.handleInput(ch)
+	f.view.handleInput("\r")
+	expect(f.text()).toContain("Esc  Clear search")
+	f.view.handleInput("\x1b")
+	expect(f.done).not.toHaveBeenCalled()
+	expect(f.text()).toContain("Mine · 2 runs")
+	expect(f.text()).toContain("Esc  Close")
+	f.view.handleInput("\x1b")
+	expect(f.done).toHaveBeenCalledOnce()
+})
+
+it("closes on one Esc after applying a whitespace-only query", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	f.view.handleInput("/")
+	f.view.handleInput(" ")
+	f.view.handleInput("\r")
+	expect(f.text()).toContain("Esc  Close")
+	f.view.handleInput("\x1b")
+	expect(f.done).toHaveBeenCalledOnce()
+})
+
+it("moves the selection with the arrows while the search is open", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	f.view.handleInput("/")
+	for (const ch of "TASK") f.view.handleInput(ch)
+	f.view.handleInput("\x1b[B")
+	await vi.waitFor(() => expect(f.text()).toContain("› TASK-2"))
+	// The field stays open with its query.
+	expect(f.text()).toContain("/  TASK")
+	f.view.handleInput("\x1b[A")
+	await vi.waitFor(() => expect(f.text()).toContain("› TASK-1"))
+})
+
+it("offers no action keys while the search is open, since letters go to the field", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	await vi.waitFor(() => expect(f.text()).toContain("[a] Approve"))
+	f.view.handleInput("/")
+	expect(f.text()).not.toContain("[a] Approve")
+	expect(f.text()).toContain("Enter  Keep     Esc  Clear")
+	f.view.handleInput("a")
+	expect(f.text()).toContain("/  a")
+	expect(f.answer).not.toHaveBeenCalled()
+})
+
+it("says the search covers only the loaded runs while older runs wait", async () => {
+	const f = fixture([waiting, stopped])
+	f.list.mockResolvedValue({ runs: [waiting, stopped], nextCursor: "older" })
+	await f.view.refresh()
+	f.view.handleInput("/")
+	for (const ch of "nothing") f.view.handleInput(ch)
+	expect(f.text()).toContain("0 of 2 loaded runs")
+	f.view.handleInput("\r")
+	expect(f.text()).toContain('0 of 2 loaded runs match "nothing" · [m] Load older runs')
+})
+
+it("shows a search that matches nothing", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	f.view.handleInput("/")
+	for (const ch of "nothing") f.view.handleInput(ch)
+	expect(f.text()).toContain("No factory runs match the search.")
+	expect(f.text()).toContain("0 of 2 runs")
+})
+
+it("moves the selection to the first run that matches the search", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	expect(f.text()).toContain("› TASK-1")
+	f.view.handleInput("/")
+	for (const ch of "TASK-2") f.view.handleInput(ch)
+	expect(f.text()).toContain("› TASK-2")
+	expect(f.text()).not.toContain("› TASK-1")
+})
+
+it("keeps the selected run when the search still matches it", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	f.view.handleInput("/")
+	for (const ch of "TASK-1") f.view.handleInput(ch)
+	expect(f.text()).toContain("› TASK-1")
+	// Shortening the query keeps the selection on the same run.
+	for (let i = 0; i < 6; i++) f.view.handleInput("\x7f")
+	expect(f.text()).toContain("› TASK-1")
+	expect(f.text()).toContain("2 runs")
+})
+
+it("does not open the search in the full flow view", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	f.view.handleInput("f")
+	f.view.handleInput("/")
+	expect(f.text()).not.toContain("task, title, flow, stage or status")
+})
+
+it("keeps the search row and the table within the terminal width", async () => {
+	const f = fixture(factoryRuns())
+	await f.view.refresh()
+	for (const width of [1, 4, 25, 55, 95]) {
+		expect(f.view.render(width).every((l) => visibleWidth(l) <= width)).toBe(true)
+	}
+})
+
+it("keeps the query when the list refreshes", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	f.view.handleInput("/")
+	for (const ch of "TASK-1") f.view.handleInput(ch)
+	f.view.handleInput("\r")
+	await f.view.refresh()
+	expect(f.text()).toContain('1 of 2 runs matches "TASK-1"')
+	expect(f.text()).not.toContain("TASK-2")
+})
+
+it("keeps the query when older runs are loaded", async () => {
+	const f = fixture([waiting])
+	f.list.mockResolvedValueOnce({ runs: [waiting], nextCursor: "older" })
+	await f.view.refresh()
+	f.view.handleInput("/")
+	for (const ch of "TASK-1") f.view.handleInput(ch)
+	f.view.handleInput("\r")
+	f.list.mockResolvedValueOnce({ runs: [waiting, stopped], nextCursor: "" })
+	f.view.handleInput("m")
+	await vi.waitFor(() => expect(f.text()).toContain('1 of 2 runs matches "TASK-1"'))
+	expect(f.text()).not.toContain("TASK-2")
+})
+
+it("opens on the caller's own runs and switches to everyone's", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	expect(f.list).toHaveBeenLastCalledWith(undefined, "mine")
+	expect(f.text()).toContain("Mine · 2 runs")
+	expect(f.text()).toContain("[s] Show everyone")
+	f.view.handleInput("s")
+	await vi.waitFor(() => expect(f.list).toHaveBeenLastCalledWith(undefined, "everyone"))
+	await vi.waitFor(() => expect(f.text()).toContain("Everyone · 2 runs"))
+})
+
+it("shows the other scope's count", async () => {
+	const f = fixture([waiting, stopped])
+	f.count.mockResolvedValue(7)
+	await f.view.refresh()
+	await vi.waitFor(() => expect(f.count).toHaveBeenCalledWith("everyone"))
+	expect(f.text()).toContain("7")
+})
+
+it("falls back to everyone's runs when the caller is not a person", async () => {
+	const f = fixture([waiting, stopped])
+	f.list.mockRejectedValueOnce(new NotAPersonError())
+	await f.view.refresh()
+	await vi.waitFor(() => expect(f.list).toHaveBeenLastCalledWith(undefined, "everyone"))
+	expect(f.text()).not.toContain("Mine")
+	expect(f.text()).toContain(waiting.task)
+})
+
+it("keeps the search when the scope changes", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	f.view.handleInput("/")
+	for (const ch of "TASK-1") f.view.handleInput(ch)
+	f.view.handleInput("\r")
+	f.view.handleInput("s")
+	await vi.waitFor(() => expect(f.list).toHaveBeenLastCalledWith(undefined, "everyone"))
+	await vi.waitFor(() => expect(f.text()).toContain('Everyone · 1 of 2 runs matches "TASK-1"'))
+})
+
+it("types s into the search instead of switching the scope", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	f.view.handleInput("/")
+	f.view.handleInput("s")
+	expect(f.text()).toContain("/  s")
+	expect(f.list).toHaveBeenLastCalledWith(undefined, "mine")
+})
+
+it("shows the scope in the status line and the other scope's count on its right", async () => {
+	const f = fixture([waiting, stopped])
+	f.count.mockResolvedValue(122)
+	await f.view.refresh()
+	await vi.waitFor(() => expect(f.text()).toContain("Mine · 2 runs · 1 needs approval   [s] Show everyone (122)"))
+	// The header carries only the views.
+	expect(f.text().split("\n")[0]).not.toContain("Mine")
+})
+
+it("keeps the other scope in view while older runs wait and runs need approval", async () => {
+	const f = fixture([waiting, stopped])
+	f.list.mockResolvedValue({ runs: [waiting, stopped], nextCursor: "older" })
+	f.count.mockResolvedValue(122)
+	await f.view.refresh()
+	await vi.waitFor(() =>
+		expect(f.text()).toContain(
+			"Mine · 2 runs loaded · [m] Load older runs · 1 needs approval   [s] Show everyone (122)",
+		),
+	)
+})
+
+it("keeps the scope key visible on a narrow terminal", async () => {
+	const f = fixture([waiting, stopped])
+	f.list.mockResolvedValue({ runs: [waiting, stopped], nextCursor: "older" })
+	f.count.mockResolvedValue(122)
+	await f.view.refresh()
+	await vi.waitFor(() => expect(f.text(60)).toContain("[s] Show everyone (122)"))
+})
+
+it("cuts the status text before the scope key on a very narrow terminal", async () => {
+	const f = fixture([waiting, stopped])
+	f.count.mockResolvedValue(122)
+	await f.view.refresh()
+	await vi.waitFor(() => expect(f.count).toHaveBeenCalled())
+	for (const width of [30, 36, 44]) {
+		expect(f.text(width)).toContain("[s] Show everyone (122)")
+		expect(f.view.render(width).every((line) => visibleWidth(line) <= width)).toBe(true)
+	}
+	expect(f.text(36)).toContain("Min...   [s] Show everyone (122)")
+	expect(f.text(44)).toContain("Mine · 2 ru...   [s] Show everyone (122)")
+})
+
+it("offers the way back to the caller's own runs", async () => {
+	const f = fixture([waiting, stopped])
+	f.count.mockResolvedValue(3)
+	await f.view.refresh()
+	f.view.handleInput("s")
+	await vi.waitFor(() => expect(f.text()).toContain("Everyone · 2 runs"))
+	expect(f.text()).toContain("[s] Show mine")
+})
+
+it("does not switch the scope from the full flow view", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	f.view.handleInput("f")
+	f.view.handleInput("s")
+	expect(f.list).toHaveBeenLastCalledWith(undefined, "mine")
+})
+
+it("neither searches nor switches the scope from the catalog tab", async () => {
+	const listFactories = vi.fn<FactoryClient["listFactories"]>(async () => factoryCatalogFixture())
+	const f = fixture([waiting, stopped], { listFactories })
+	await f.view.refresh()
+	f.view.handleInput("\t")
+	f.view.handleInput("\t")
+	await vi.waitFor(() => expect(listFactories).toHaveBeenCalledOnce())
+	f.view.handleInput("/")
+	f.view.handleInput("s")
+	expect(f.text()).not.toContain("task, title, flow, stage or status")
+	expect(f.list.mock.calls.map(([, scope]) => scope)).toEqual(["mine"])
+	f.view.handleInput("\t")
+	expect(f.text()).toContain("Mine · 2 runs")
+})
+
+it("keeps the open search field within the terminal width", async () => {
+	const f = fixture(factoryRuns())
+	await f.view.refresh()
+	f.view.handleInput("/")
+	for (const ch of "a long query that keeps going") f.view.handleInput(ch)
+	for (const width of [1, 4, 25, 55, 95]) {
+		expect(f.view.render(width).every((l) => visibleWidth(l) <= width)).toBe(true)
+	}
+})
+
+it("shows the scope of the flow view", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	f.view.handleInput("f")
+	expect(f.text()).not.toContain("No factory runs.")
+})
+
+it("shows the error instead of retrying when everyone's runs are refused too", async () => {
+	const f = fixture([waiting, stopped])
+	f.list.mockRejectedValue(new NotAPersonError())
+	await f.view.refresh()
+	expect(f.list.mock.calls.map(([, scope]) => scope)).toEqual(["mine", "everyone"])
+	expect(f.text()).toContain("Sign in as a person to list your own work.")
+})
+
+it("reads the other scope's count again on each refresh", async () => {
+	const f = fixture([waiting, stopped])
+	f.count.mockResolvedValueOnce(1).mockResolvedValueOnce(9)
+	await f.view.refresh()
+	await vi.waitFor(() => expect(f.text()).toContain("[s] Show everyone (1)"))
+	await f.view.refresh()
+	await vi.waitFor(() => expect(f.text()).toContain("[s] Show everyone (9)"))
+})
+
+it("keeps the count it has when reading it again fails", async () => {
+	const f = fixture([waiting, stopped])
+	f.count.mockResolvedValueOnce(4).mockRejectedValueOnce(new Error("timeout"))
+	await f.view.refresh()
+	await vi.waitFor(() => expect(f.text()).toContain("[s] Show everyone (4)"))
+	await f.view.refresh()
+	await vi.waitFor(() => expect(f.count).toHaveBeenCalledTimes(2))
+	expect(f.text()).toContain("[s] Show everyone (4)")
+})
+
+it("drops a run read in the previous scope when the scope changes", async () => {
+	const f = fixture([waiting, stopped])
+	let finishRead: (d: Detail) => void = () => {}
+	f.get.mockImplementationOnce(() => new Promise<Detail>((resolve) => (finishRead = resolve)))
+	void f.view.refresh()
+	await vi.waitFor(() => expect(f.get).toHaveBeenCalledOnce())
+	f.list.mockImplementationOnce(() => new Promise(() => {}))
+	f.view.handleInput("s")
+	finishRead(waiting)
+	// Let the finished read run to its end before looking.
+	await new Promise((resolve) => setTimeout(resolve, 0))
+	expect(f.text()).toContain("Everyone · 0 runs")
+	expect(f.text()).toContain("Reading factory runs")
+	expect(f.text()).not.toContain(waiting.need)
+})
+
+it("removes terminal commands from a pasted query", async () => {
+	const f = fixture([waiting, stopped])
+	await f.view.refresh()
+	f.view.handleInput("/")
+	f.view.handleInput("\x1b[200~TASK\x1b]52;c;ZXZpbA==\x07-1\x1b[31m\x1b[201~")
+	const open = f.view.render(200).join("\n")
+	expect(open).not.toContain("]52;")
+	expect(open).not.toContain("\x1b[31m")
+	f.view.handleInput("\r")
+	const applied = f.view.render(200).join("\n")
+	expect(applied).not.toContain("]52;")
+	expect(f.text(200)).toContain('1 of 2 runs matches "TASK-1"')
 })

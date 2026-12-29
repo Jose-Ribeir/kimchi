@@ -49,6 +49,7 @@ import { liveTheme } from "../components/live-theme.js"
 import { formatDuration, formatWorkedDuration } from "../extensions/format.js"
 import { isDefaultToolEnabled, onThemeChange } from "../settings-watcher.js"
 import { lookupMcpCallLabel } from "../shared/mcp-call-lookup.js"
+import { sanitizeTerminalDisplayText } from "../utils/terminal-text.js"
 import { readCodemodeContextReduction } from "./codemode/outcome.js"
 import {
 	codemodeActionSummary,
@@ -79,6 +80,7 @@ const REDACTED_SPAN_RE = /\[REDACTED-[A-Z0-9_]+\]|\[[A-Z][A-Z0-9_]{0,40}_\d+\]/
 import { heldLine } from "./questionnaire/constants.js"
 import { isGateBlockedToolCall } from "./todos/checkin-gate.js"
 import { TODO_WRITE_TOOL_NAMES } from "./todos/session.js"
+import { isTodoConfirmInput } from "./todos/tool.js"
 import { createTrackedEditTool, createTrackedWriteTool } from "./work-attribution/file-transitions.js"
 
 const RESET = "\x1b[0m"
@@ -103,9 +105,13 @@ let renderStyleGeneration = 0
 let themeChangeListenerRegistered = false
 const HIDDEN_TOOL_BLOCK_NAMES = new Set<string>([...TODO_WRITE_TOOL_NAMES, ...FERMENT_V2_TOOL_NAMES])
 
-/** Tools that render no block at all (todos, ferment v2 state). */
-export function isHiddenToolBlockName(name: string): boolean {
-	return HIDDEN_TOOL_BLOCK_NAMES.has(name.toLowerCase())
+/** Tools that render no block at all (todo writes, ferment v2 state).
+ *  Confirm calls share the todos name but match legacy confirm_todos:
+ *  they remain visible as ordinary operations. */
+export function isHiddenToolBlockName(name: string, args?: unknown): boolean {
+	const lowered = name.toLowerCase()
+	if (lowered === "todos" && isTodoConfirmInput(args)) return false
+	return HIDDEN_TOOL_BLOCK_NAMES.has(lowered)
 }
 const WRAP_MARK = "\uE000"
 const KITTY_IMAGE_PREFIX = "\x1b_G"
@@ -397,7 +403,7 @@ function patchGlobalToolBorders(): void {
 
 	const originalRender = proto.render
 	proto.render = function patchedContainerRender(width: number): string[] {
-		if (isToolExecutionLike(this) && isHiddenToolBlockName(this.toolName)) return []
+		if (isToolExecutionLike<{ args?: unknown }>(this) && isHiddenToolBlockName(this.toolName, this.args)) return []
 		if (isToolExecutionLike(this)) {
 			const cached = (this as any)[TOOL_RENDER_CACHE]
 			if (cached?.width === width && cached?.mode === toolBackgroundMode) {
@@ -421,7 +427,7 @@ function patchGlobalToolBorders(): void {
 }
 
 function summarizeText(text: string, max = 60): string {
-	const oneLine = text.replace(/\n/g, " ").trim()
+	const oneLine = sanitizeTerminalDisplayText(text).trim()
 	if (oneLine.length <= max) return oneLine
 	return `${oneLine.slice(0, Math.max(0, max - 3))}...`
 }
@@ -1052,9 +1058,9 @@ export function createErrorTruncatingResultRenderer(
 function shortPath(cwd: string, filePath: string): string {
 	if (!filePath) return ""
 	const rel = relative(cwd, filePath)
-	if (!rel.startsWith("..") && !rel.startsWith("/")) return rel || "."
+	if (!rel.startsWith("..") && !rel.startsWith("/")) return sanitizeTerminalDisplayText(rel || ".")
 	const home = process.env.HOME ?? ""
-	return home ? filePath.replace(home, "~") : filePath
+	return sanitizeTerminalDisplayText(home ? filePath.replace(home, "~") : filePath)
 }
 
 // ---------------------------------------------------------------------------
@@ -3184,7 +3190,7 @@ function renderGenericToolCall(
 		// The tool call is persisted and replayed; its plan must remain readable even when tools are collapsed.
 		const transcript = new Container()
 		transcript.addChild(new Text(toolHeader("Submit Plan", "", theme, toolStatusDot(ctx, theme)), 0, 0))
-		transcript.addChild(new Markdown(getStringArg(args, "plan"), 0, 0, getMarkdownTheme()))
+		transcript.addChild(new Markdown(sanitizeLines(getRawStringArg(args, "plan")), 0, 0, getMarkdownTheme()))
 		return transcript
 	}
 	const sp = (path: string) => shortPath(ctx.cwd ?? process.cwd(), path)
@@ -3258,7 +3264,8 @@ export function isFailedToolResult(
 	return result?.isError === true || webFetchErrorLine(name, result) !== undefined
 }
 
-function getStringArg(args: unknown, ...keys: string[]): string {
+/** Not sanitized, so structure such as line breaks or JSON stays intact. Sanitize the parts you display. */
+function getRawStringArg(args: unknown, ...keys: string[]): string {
 	for (const key of keys) {
 		const value = (args as Record<string, unknown> | undefined)?.[key]
 		if (typeof value === "string" && value.trim()) return value.trim()
@@ -3266,12 +3273,22 @@ function getStringArg(args: unknown, ...keys: string[]): string {
 	return ""
 }
 
+/** One line of text, safe to display. */
+function getStringArg(args: unknown, ...keys: string[]): string {
+	return sanitizeTerminalDisplayText(getRawStringArg(args, ...keys))
+}
+
+/** Sanitizes each line separately, for text that needs its line breaks and indentation, such as Markdown. */
+function sanitizeLines(text: string): string {
+	return normalizeToLf(text).replace(/\t/g, "   ").split("\n").map(sanitizeTerminalDisplayText).join("\n")
+}
+
 function getStringArrayArg(args: unknown, ...keys: string[]): string[] {
 	for (const key of keys) {
 		const value = (args as Record<string, unknown> | undefined)?.[key]
 		if (!Array.isArray(value)) continue
 		const items = value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-		if (items.length > 0) return items
+		if (items.length > 0) return items.map(sanitizeTerminalDisplayText)
 	}
 	return []
 }
@@ -3620,14 +3637,14 @@ function getApplyPatchResultMeta(
 	ctx: ToolRenderContext,
 	sp: (path: string) => string,
 ): ApplyPatchResultMeta | null {
-	const patchText = getStringArg(args ?? ctx?.args, "patchText", "patch_text")
+	const patchText = getRawStringArg(args ?? ctx?.args, "patchText", "patch_text")
 	if (!patchText) return null
 	const preview = getCachedApplyPatchPreview(patchText, sp, ctx)
 	return preview && ctx.state?._applyPatchMeta ? (ctx.state._applyPatchMeta as ApplyPatchResultMeta) : null
 }
 
 function renderApplyPatchCall(args: unknown, theme: Theme, ctx: ToolRenderContext, sp: (path: string) => string): Text {
-	const patchText = getStringArg(args, "patchText", "patch_text")
+	const patchText = getRawStringArg(args, "patchText", "patch_text")
 	const summary = stableCallSummary(ctx, "_callSummary", () => summarizeOpenAiToolCall("apply_patch", args, theme, sp))
 	const timer = formatToolTimer(getToolElapsedMs(ctx))
 	const hdr = toolHeader("Apply Patch", summary, theme, toolStatusDot(ctx, theme), timer)
@@ -3776,7 +3793,7 @@ const MCP_ARGS_SUFFIX_MAX = 120
  * one line. When `expanded` is true all values are shown in full.
  */
 export function summarizeMcpToolInvocationArgs(args: unknown, expanded = false): string {
-	const rawArgs = getStringArg(args, "args")
+	const rawArgs = getRawStringArg(args, "args")
 	if (!rawArgs) return ""
 	try {
 		const parsed = JSON.parse(rawArgs)
@@ -3791,7 +3808,7 @@ export function summarizeMcpToolInvocationArgs(args: unknown, expanded = false):
 			if (Array.isArray(val)) {
 				if (val.length === 0) continue
 				if (expanded) {
-					display = val.map((v) => String(v)).join(", ")
+					display = val.map((v) => sanitizeLines(String(v))).join(", ")
 				} else {
 					const first = String(val[0])
 					display =
@@ -3802,9 +3819,10 @@ export function summarizeMcpToolInvocationArgs(args: unknown, expanded = false):
 			} else if (typeof val === "object") {
 				continue // skip nested objects
 			} else {
-				display = expanded ? String(val) : summarizeText(String(val), MCP_ARG_VALUE_MAX)
+				display = expanded ? sanitizeLines(String(val)) : summarizeText(String(val), MCP_ARG_VALUE_MAX)
 			}
-			const part = `${key}=${display}`
+			// Sanitize after JSON.parse: it creates control characters from \u001b escapes, and earlier cleaning can break the JSON.
+			const part = `${sanitizeTerminalDisplayText(key)}=${display}`
 			// In collapsed mode stop adding parts if we'd exceed the suffix cap.
 			if (!expanded) {
 				const currentLen = parts.reduce((n, p) => n + p.length + 2, 0)
@@ -3951,7 +3969,7 @@ export function summarizeOpenAiToolCall(
 ): string {
 	switch (name) {
 		case "apply_patch": {
-			const patchText = getStringArg(args, "patchText", "patch_text")
+			const patchText = getRawStringArg(args, "patchText", "patch_text")
 			const files = extractApplyPatchFiles(patchText)
 			if (files.length === 0) return theme.fg("muted", "patch")
 			if (files.length === 1) return sp(files[0])
@@ -4036,6 +4054,10 @@ export function summarizeOpenAiToolCall(
 			return getStringArg(args, "to") || theme.fg("muted", "watch session")
 		case "list_agents":
 			return theme.fg("muted", "subagents and sessions")
+		case "list_past_sessions":
+			return getStringArg(args, "query") || theme.fg("muted", "past sessions")
+		case "read_session":
+			return getStringArg(args, "session") || theme.fg("muted", "past session")
 		case "TaskCreate":
 			return summarizeText(getStringArg(args, "subject") || "create task", 72)
 		case "TaskList":
@@ -4631,8 +4653,8 @@ export default function (pi: ExtensionAPI) {
 					let value = sp(args.path ?? "")
 					if (args.offset || args.limit) {
 						const parts: string[] = []
-						if (args.offset) parts.push(`offset=${args.offset}`)
-						if (args.limit) parts.push(`limit=${args.limit}`)
+						if (args.offset) parts.push(`offset=${sanitizeTerminalDisplayText(String(args.offset))}`)
+						if (args.limit) parts.push(`limit=${sanitizeTerminalDisplayText(String(args.limit))}`)
 						value += ` ${theme.fg("muted", `(${parts.join(", ")})`)}`
 					}
 					return value
@@ -4692,7 +4714,7 @@ export default function (pi: ExtensionAPI) {
 					// command (with real newlines) as a continued branch block below.
 					const hdr = toolHeader("Bash", "", theme, toolStatusDot(ctx, theme), timer)
 					const cmdBlock = withBranch(
-						command
+						sanitizeLines(command)
 							.split("\n")
 							.map((l) => theme.fg("accent", l))
 							.join("\n"),
@@ -4754,7 +4776,7 @@ export default function (pi: ExtensionAPI) {
 			renderCall(args, theme, ctx) {
 				const summary = stableCallSummary(ctx, "_callSummary", () => {
 					let value = `"${summarizeText(args.pattern, 40)}"`
-					if (args.path) value += ` in ${args.path}`
+					if (args.path) value += ` in ${sp(args.path)}`
 					return value
 				})
 				const timer = formatToolTimer(getToolElapsedMs(ctx))
@@ -4804,7 +4826,7 @@ export default function (pi: ExtensionAPI) {
 			renderCall(args, theme, ctx) {
 				const summary = stableCallSummary(ctx, "_callSummary", () => {
 					let value = `"${summarizeText(args.pattern, 40)}"`
-					if (args.path) value += ` in ${args.path}`
+					if (args.path) value += ` in ${sp(args.path)}`
 					return value
 				})
 				const timer = formatToolTimer(getToolElapsedMs(ctx))

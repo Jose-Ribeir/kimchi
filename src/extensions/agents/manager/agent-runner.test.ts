@@ -6,7 +6,7 @@ import * as diagnostics from "@getkimchi/kimchi-bridge/reconcile"
 import { Type } from "typebox"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { populateCliArgs } from "../../../cli-args.js"
-import { createContext, createToolContext } from "../../__mocks__/context.js"
+import { createContext } from "../../__mocks__/context.js"
 import { createExtensionApi } from "../../__mocks__/extension-api.js"
 import { AUTO_MODEL_PROVIDER } from "../../auto-model/constants.js"
 import dapExtension from "../../dap.js"
@@ -176,10 +176,6 @@ vi.mock("./permissions-loader.js", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("./permissions-loader.js")>()
 	return { ...actual, loadPermissionsModule: vi.fn(actual.loadPermissionsModule) }
 })
-vi.mock("../worker-report.js", async (importOriginal) => {
-	const actual = await importOriginal<typeof import("../worker-report.js")>()
-	return { ...actual, createWorkerReportExtension: vi.fn(actual.createWorkerReportExtension) }
-})
 // Full mock: the real MCP adapter module pulls pi-mcp-adapter and network
 // boundaries; these tests only observe that the factory is wired into the
 // list. The extension's own behaviour is covered by src/extensions/mcp.
@@ -215,7 +211,6 @@ import {
 	subagentBashDefaultTimeoutExtension,
 } from "../../agents/subagent-bash-clamp.js"
 import { createAutoModelRoutingExtension } from "../../auto-model/index.js"
-import { FERMENT_TOOL_NAMES } from "../../ferment/tool-names.js"
 import infrastructureBreakerExtension from "../../infrastructure-breaker.js"
 import { createKimchiMcpAdapterExtension } from "../../mcp/index.js"
 import { createMemoryExtension } from "../../memory/index.js"
@@ -225,12 +220,12 @@ import requestTimingExtension from "../../request-timing.js"
 import { createResponseRecoveryExtension } from "../../response-recovery.js"
 import telemetryExtension from "../../telemetry/index.js"
 import { perfExtension } from "../../telemetry/perf/extension.js"
+import usageBreakdownExtension from "../../usage-breakdown/index.js"
 import { installKimchiHostPorts } from "../../work-attribution/host-ports.js"
 import { createInteractiveTimeBudget } from "../interactive-time-budget.js"
 import { getAgentConfig, getConfig, getToolNamesForType } from "../personas/agent-types.js"
 import { scanBriefSkills } from "../prompt/brief-skill-loader.js"
 import { buildAgentPrompt } from "../prompt/prompts.js"
-import { createWorkerReportExtension } from "../worker-report.js"
 import {
 	buildInlineExtensionFactories,
 	getActiveSubagentToolNames,
@@ -261,7 +256,6 @@ const mockReadTelemetryConfig = vi.mocked(readTelemetryConfig)
 const mockLoadConfig = vi.mocked(loadConfig)
 const mockSettingsManagerCreate = vi.mocked(SettingsManager.create)
 const mockCreateWorkAttributionExtension = vi.mocked(createWorkAttributionExtension)
-const mockCreateWorkerReportExtension = vi.mocked(createWorkerReportExtension)
 const mockCreateWorkerPermissionsExtension = vi.mocked(createWorkerPermissionsExtension)
 const mockGetPermissionsExtensionOptions = vi.mocked(getPermissionsExtensionOptions)
 const mockLoadPermissionsModule = vi.mocked(loadPermissionsModule)
@@ -489,7 +483,7 @@ describe("runAgent — telemetry extension", () => {
 		const ctorArg = mockDefaultResourceLoader.mock.calls[0]?.[0]
 		expect(ctorArg).toHaveProperty("extensionFactories")
 		expect(Array.isArray(ctorArg?.extensionFactories)).toBe(true)
-		expect(ctorArg?.extensionFactories).toHaveLength(9)
+		expect(ctorArg?.extensionFactories).toHaveLength(10)
 		expect(ctorArg?.extensionFactories).toContain(codexCorrelationExtension)
 		expect(ctorArg?.extensionFactories).not.toContain(dapExtension)
 		expect(mockReadTelemetryConfig).toHaveBeenCalled()
@@ -661,7 +655,7 @@ describe("runAgent — telemetry extension", () => {
 		const ctorArg = mockDefaultResourceLoader.mock.calls[0]?.[0]
 		expect(ctorArg).toHaveProperty("extensionFactories")
 		expect(Array.isArray(ctorArg?.extensionFactories)).toBe(true)
-		expect(ctorArg?.extensionFactories).toHaveLength(9)
+		expect(ctorArg?.extensionFactories).toHaveLength(10)
 		expect(ctorArg?.extensionFactories).not.toContain(dapExtension)
 		expect(mockReadTelemetryConfig).toHaveBeenCalled()
 		expect(mockTelemetryExtension).toHaveBeenCalledWith(mockReadTelemetryConfig.mock.results[0].value)
@@ -719,7 +713,7 @@ describe("runAgent — telemetry extension", () => {
 		})
 
 		const ctorArg = mockDefaultResourceLoader.mock.calls[0]?.[0]
-		expect(ctorArg?.extensionFactories).toHaveLength(10)
+		expect(ctorArg?.extensionFactories).toHaveLength(11)
 		expect(ctorArg?.extensionFactories).toContain(dapExtension)
 		// The debug tool names must flow into the child session's tool allowlist so the
 		// SDK activates them once the dap extension registers them on session_start.
@@ -777,10 +771,10 @@ describe("runAgent — telemetry extension", () => {
 		const loaderOptions = mockDefaultResourceLoader.mock.calls[0]?.[0]
 		expect(loaderOptions?.noExtensions).toBe(true)
 		expect(loaderOptions?.noSkills).toBe(true)
-		// Seven host-installed factories plus the worker permission gate: no web
+		// Eight host-installed factories plus the worker permission gate: no web
 		// or MCP factories, and no caller-provided inline factories in this
 		// focused profile run.
-		expect(loaderOptions?.extensionFactories).toHaveLength(9)
+		expect(loaderOptions?.extensionFactories).toHaveLength(10)
 		expect(mockScanBriefSkills).not.toHaveBeenCalled()
 		expect(mockCreateKimchiMcpAdapterExtension).not.toHaveBeenCalled()
 	})
@@ -809,42 +803,6 @@ describe("runAgent — telemetry extension", () => {
 		for (const handler of childApi.getHandlers("tool_call")) await handler(event, childContext)
 
 		expect(event.input).toHaveProperty("timeout", DEFAULT_BASH_TIMEOUT_SECONDS)
-	})
-
-	it("adds a worker report capability only for Ferment-linked sessions", async () => {
-		const linkedSession = makeFakeSession({ activeToolNames: ["read", "submit_agent_report"] })
-		const ordinarySession = makeFakeSession({ activeToolNames: ["read"] })
-		mockCreateAgentSession
-			.mockResolvedValueOnce({
-				session: linkedSession as unknown as Awaited<ReturnType<typeof createAgentSession>>["session"],
-				extensionsResult: { extensions: [], tools: [] } as unknown as Awaited<
-					ReturnType<typeof createAgentSession>
-				>["extensionsResult"],
-			})
-			.mockResolvedValueOnce({
-				session: ordinarySession as unknown as Awaited<ReturnType<typeof createAgentSession>>["session"],
-				extensionsResult: { extensions: [], tools: [] } as unknown as Awaited<
-					ReturnType<typeof createAgentSession>
-				>["extensionsResult"],
-			})
-		mockGetConfig.mockReturnValue(makeTypeConfig({ extensions: true, skills: false }))
-
-		await runAgent(ctx as unknown as Parameters<typeof runAgent>[0], "General-Purpose", "linked work", {
-			pi: pi as unknown as RunOptions["pi"],
-			workerReport: { submit: vi.fn(), isAccepted: vi.fn(() => false) },
-		})
-		await runAgent(ctx as unknown as Parameters<typeof runAgent>[0], "General-Purpose", "ordinary work", {
-			pi: pi as unknown as RunOptions["pi"],
-		})
-
-		const linkedLoaderOptions = mockDefaultResourceLoader.mock.calls[0]?.[0]
-		const ordinaryLoaderOptions = mockDefaultResourceLoader.mock.calls[1]?.[0]
-		// Counts include recovery and the two bundled web-tool factories appended after the
-		// builder's list (extensions: true → inherited via registration).
-		expect(linkedLoaderOptions?.extensionFactories).toHaveLength(13)
-		expect(ordinaryLoaderOptions?.extensionFactories).toHaveLength(12)
-		expect(linkedSession.setActiveToolsByName).toHaveBeenCalledWith(["submit_agent_report"])
-		expect(ordinarySession.setActiveToolsByName).toHaveBeenCalledWith([])
 	})
 
 	it("preloads trigger-matched skills from the task brief", async () => {
@@ -899,7 +857,9 @@ describe("runAgent — telemetry extension", () => {
 		expect(mockScanBriefSkills).not.toHaveBeenCalled()
 	})
 
-	it("does not auto-load brief skills when the persona preloads an explicit skill list", async () => {
+	it("forwards explicit skill metadata without brief trigger-matching", async () => {
+		const { preloadSkills } = await import("../prompt/skill-loader.js")
+		vi.mocked(preloadSkills).mockReturnValueOnce([{ name: "pdf", content: "PDF SKILL\nSkill directory: /skills/pdf" }])
 		const session = makeFakeSession({})
 		mockCreateAgentSession.mockResolvedValue({
 			session: session as unknown as Awaited<ReturnType<typeof createAgentSession>>["session"],
@@ -914,6 +874,10 @@ describe("runAgent — telemetry extension", () => {
 		})
 
 		expect(mockScanBriefSkills).not.toHaveBeenCalled()
+		const extras = mockBuildAgentPrompt.mock.calls[0]?.[4] as
+			| { skillBlocks?: { name: string; content: string }[] }
+			| undefined
+		expect(extras?.skillBlocks).toEqual([{ name: "pdf", content: "PDF SKILL\nSkill directory: /skills/pdf" }])
 	})
 
 	it("does not auto-load brief skills with inherit_context", async () => {
@@ -977,55 +941,6 @@ describe("runAgent — telemetry extension", () => {
 		}
 
 		expect(mockScanBriefSkills).not.toHaveBeenCalled()
-	})
-
-	it("stops a linked worker immediately after its host accepts the report", async () => {
-		const abortSpy = vi.fn()
-		let accepted = false
-		const submit = vi.fn(() => {
-			accepted = true
-			return { accepted: true, message: "accepted" }
-		})
-		const session = makeFakeSession({
-			abortSpy,
-			emitUsage: false,
-			promptAction: async (emit) => {
-				const factory = mockCreateWorkerReportExtension.mock.results[0]?.value
-				const childApi = createExtensionApi()
-				await runInlineExtension(factory, childApi.api)
-				const tool = childApi.getRegisteredTool("submit_agent_report")
-				await tool.execute(
-					"report-1",
-					{
-						status: "completed",
-						summary: "done",
-						steps_completed: ["implemented"],
-						remaining_steps: [],
-					},
-					undefined,
-					undefined,
-					createToolContext(),
-				)
-				emit({ type: "tool_execution_end", toolName: "submit_agent_report" })
-				await new Promise<void>((resolve) => queueMicrotask(() => resolve()))
-			},
-		})
-		mockCreateAgentSession.mockResolvedValue({
-			session: session as unknown as Awaited<ReturnType<typeof createAgentSession>>["session"],
-			extensionsResult: { extensions: [], tools: [] } as unknown as Awaited<
-				ReturnType<typeof createAgentSession>
-			>["extensionsResult"],
-		})
-		mockGetConfig.mockReturnValue(makeTypeConfig({ extensions: true, skills: false }))
-
-		const result = await runAgent(ctx as unknown as Parameters<typeof runAgent>[0], "General-Purpose", "linked work", {
-			pi: pi as unknown as RunOptions["pi"],
-			workerReport: { submit, isAccepted: () => accepted },
-		})
-
-		expect(submit).toHaveBeenCalledOnce()
-		expect(abortSpy).toHaveBeenCalledOnce()
-		expect(result.aborted).toBe(false)
 	})
 
 	it("stops a session after a caller-accepted terminal tool, but not after a rejected call", async () => {
@@ -1275,6 +1190,25 @@ describe("runAgent — tokenBudget forwarding", () => {
 		expect(abortSpy).toHaveBeenCalled()
 		expect(result.aborted).toBe(true)
 		expect(result.abortReason).toBe("token_budget")
+	})
+
+	it("clamps a sub-1k token budget to the 1024-token per-run floor", async () => {
+		const abortSpy = vi.fn()
+		const session = makeFakeSession({ promptTokens: 1_000, outputTokens: 1_000, abortSpy })
+		mockCreateAgentSession.mockResolvedValue({
+			session: session as unknown as Awaited<ReturnType<typeof createAgentSession>>["session"],
+			extensionsResult: { extensions: [], tools: [] } as unknown as Awaited<
+				ReturnType<typeof createAgentSession>
+			>["extensionsResult"],
+		})
+
+		const result = await runAgent(ctx as unknown as Parameters<typeof runAgent>[0], "General-Purpose", "do something", {
+			pi: pi as unknown as RunOptions["pi"],
+			tokenBudget: 1,
+		})
+
+		expect(abortSpy).not.toHaveBeenCalled()
+		expect(result.aborted).toBe(false)
 	})
 
 	it("does NOT count cacheWrite tokens toward tokenBudget", async () => {
@@ -1963,7 +1897,7 @@ describe("runAgent — profile tool access", () => {
 	it("activates requested builtin tools even when the parent session did not have them active", async () => {
 		mockGetToolNamesForType.mockReturnValue(["read", "bash", "grep", "find", "ls"])
 		const session = makeFakeSession({
-			activeToolNames: ["read", "bash", "edit", "web_search", "Agent", "scope_ferment"],
+			activeToolNames: ["read", "bash", "edit", "web_search", "Agent", "custom_extension_tool"],
 		})
 		mockCreateAgentSession.mockResolvedValue({
 			session: session as unknown as Awaited<ReturnType<typeof createAgentSession>>["session"],
@@ -1976,7 +1910,15 @@ describe("runAgent — profile tool access", () => {
 			pi: pi as unknown as RunOptions["pi"],
 		})
 
-		expect(session.setActiveToolsByName).toHaveBeenCalledWith(["read", "bash", "grep", "find", "ls", "web_search"])
+		expect(session.setActiveToolsByName).toHaveBeenCalledWith([
+			"read",
+			"bash",
+			"grep",
+			"find",
+			"ls",
+			"web_search",
+			"custom_extension_tool",
+		])
 		expect(mockBuildAgentPrompt.mock.calls.at(-1)?.[4]?.activeToolNames).toEqual([
 			"read",
 			"bash",
@@ -1984,6 +1926,7 @@ describe("runAgent — profile tool access", () => {
 			"find",
 			"ls",
 			"web_search",
+			"custom_extension_tool",
 		])
 	})
 
@@ -2032,19 +1975,9 @@ describe("runAgent — profile tool access", () => {
 		expect(session.setActiveToolsByName).toHaveBeenCalledWith(["read", "grep", "web_search"])
 	})
 
-	it("strips all ferment tools from subagents regardless of registered extensions", async () => {
-		// Subagents must not mutate ferment state (lifecycle, planning, discovery).
-		// All ferment tool names are in EXCLUDED_TOOL_NAMES so they are filtered
-		// out at session init regardless of which extensions are loaded.
-		const fermentToolsInSession = [
-			"scope_ferment",
-			"activate_ferment_phase",
-			"start_ferment_step",
-			"list_ferments",
-			"request_ferment_workflow",
-		]
+	it("excludes recursive Agent spawning while retaining ordinary tools", async () => {
 		const session = makeFakeSession({
-			activeToolNames: ["read", "grep", "web_search", ...fermentToolsInSession],
+			activeToolNames: ["read", "grep", "web_search", "Agent"],
 		})
 		mockCreateAgentSession.mockResolvedValue({
 			session: session as unknown as Awaited<ReturnType<typeof createAgentSession>>["session"],
@@ -2058,9 +1991,7 @@ describe("runAgent — profile tool access", () => {
 		})
 
 		const calledWith = (session.setActiveToolsByName as ReturnType<typeof vi.fn>).mock.calls[0][0] as string[]
-		for (const name of FERMENT_TOOL_NAMES) {
-			expect(calledWith, `ferment tool "${name}" must be excluded from subagents`).not.toContain(name)
-		}
+		expect(calledWith).not.toContain("Agent")
 		expect(calledWith).toContain("read")
 		expect(calledWith).toContain("grep")
 		expect(calledWith).toContain("web_search")
@@ -2341,103 +2272,6 @@ describe("runAgent — budget awareness steers", () => {
 		const steerCalls = session.steer.mock.calls
 		const tokenSteer = steerCalls.find((c: string[]) => c[0].includes("output token limit"))
 		expect(tokenSteer).toBeUndefined()
-	})
-})
-
-describe("runAgent — linked worker hard turn limit", () => {
-	it("completes when the host accepts a report on the final allowed turn", async () => {
-		const abortSpy = vi.fn()
-		const session = makeFakeSession({
-			abortSpy,
-			emitUsage: false,
-			events: [{ type: "tool_execution_end", toolName: "submit_agent_report" }, { type: "turn_end" }],
-		})
-		mockCreateAgentSession.mockResolvedValue({
-			session: session as unknown as Awaited<ReturnType<typeof createAgentSession>>["session"],
-			extensionsResult: { extensions: [], tools: [] } as unknown as Awaited<
-				ReturnType<typeof createAgentSession>
-			>["extensionsResult"],
-		})
-		mockGetConfig.mockReturnValue(makeTypeConfig({ extensions: true, skills: false }))
-		mockGetAgentConfig.mockReturnValue(makeAgentConfig())
-
-		const result = await runAgent(
-			makeFakeCtx() as unknown as Parameters<typeof runAgent>[0],
-			"General-Purpose",
-			"work",
-			{
-				pi: makeFakePi() as unknown as RunOptions["pi"],
-				maxTurns: 1,
-				hardTurnLimit: true,
-				workerReport: { submit: vi.fn(), isAccepted: vi.fn(() => true) },
-			},
-		)
-
-		expect(abortSpy).toHaveBeenCalledOnce()
-		expect(result).toMatchObject({ aborted: false, abortReason: undefined, turnsUsed: 1 })
-	})
-
-	it("does not apply token-budget handling after the host accepts a report", async () => {
-		const abortSpy = vi.fn()
-		const session = makeFakeSession({
-			abortSpy,
-			events: [{ type: "tool_execution_end", toolName: "submit_agent_report" }, ...turnEvents(2_000)],
-		})
-		mockCreateAgentSession.mockResolvedValue({
-			session: session as unknown as Awaited<ReturnType<typeof createAgentSession>>["session"],
-			extensionsResult: { extensions: [], tools: [] } as unknown as Awaited<
-				ReturnType<typeof createAgentSession>
-			>["extensionsResult"],
-		})
-		mockGetConfig.mockReturnValue(makeTypeConfig({ extensions: true, skills: false }))
-		mockGetAgentConfig.mockReturnValue(makeAgentConfig())
-
-		const result = await runAgent(
-			makeFakeCtx() as unknown as Parameters<typeof runAgent>[0],
-			"General-Purpose",
-			"work",
-			{
-				pi: makeFakePi() as unknown as RunOptions["pi"],
-				tokenBudget: 1_024,
-				workerReport: { submit: vi.fn(), isAccepted: vi.fn(() => true) },
-			},
-		)
-
-		expect(abortSpy).toHaveBeenCalledOnce()
-		expect(session.steer).not.toHaveBeenCalledWith(expect.stringContaining("output token limit"))
-		expect(result).toMatchObject({ aborted: false, abortReason: undefined })
-	})
-
-	it("aborts a Ferment-linked worker at max_turns without grace turns", async () => {
-		const abortSpy = vi.fn()
-		const session = makeFakeSession({
-			abortSpy,
-			emitUsage: false,
-			events: [{ type: "turn_end" }, { type: "turn_end" }],
-		})
-		mockCreateAgentSession.mockResolvedValue({
-			session: session as unknown as Awaited<ReturnType<typeof createAgentSession>>["session"],
-			extensionsResult: { extensions: [], tools: [] } as unknown as Awaited<
-				ReturnType<typeof createAgentSession>
-			>["extensionsResult"],
-		})
-		mockGetConfig.mockReturnValue(makeTypeConfig({ extensions: true, skills: false }))
-		mockGetAgentConfig.mockReturnValue(makeAgentConfig())
-
-		const result = await runAgent(
-			makeFakeCtx() as unknown as Parameters<typeof runAgent>[0],
-			"General-Purpose",
-			"work",
-			{
-				pi: makeFakePi() as unknown as RunOptions["pi"],
-				maxTurns: 2,
-				hardTurnLimit: true,
-				workerReport: { submit: vi.fn(), isAccepted: vi.fn(() => false) },
-			},
-		)
-
-		expect(abortSpy).toHaveBeenCalledOnce()
-		expect(result).toMatchObject({ aborted: true, abortReason: "max_turns", turnsUsed: 2 })
 	})
 })
 
@@ -3155,7 +2989,7 @@ describe("resumeAgent — maxDuration enforcement", () => {
 		vi.clearAllMocks()
 	})
 
-	it("classifies submit_agent_report as success even after maxDuration fires", async () => {
+	it("classifies an accepted terminal tool as success even after maxDuration fires", async () => {
 		const abortSpy = vi.fn()
 		const subscribers: Subscriber[] = []
 		let resolvePrompt: (() => void) | undefined
@@ -3187,13 +3021,13 @@ describe("resumeAgent — maxDuration enforcement", () => {
 		const resultPromise = resumeAgent(session as unknown as AgentSession, "finish", {
 			maxTurns: 5,
 			maxDuration: 60,
-			shouldTerminateAfterTool: (toolName) => toolName === "submit_agent_report",
+			shouldTerminateAfterTool: (toolName) => toolName === "submit_verdict",
 		})
 
 		await vi.advanceTimersByTimeAsync(60_001)
 		expect(abortSpy).toHaveBeenCalledOnce()
 
-		emit({ type: "tool_execution_end", toolName: "submit_agent_report" })
+		emit({ type: "tool_execution_end", toolName: "submit_verdict" })
 		emit({ type: "turn_end" })
 		resolvePrompt?.()
 
@@ -3658,14 +3492,13 @@ describe("resumeAgent — inactivity steering", () => {
 		const abortSpy = vi.fn()
 		const session = makeFakeSession({
 			abortSpy,
-			events: [{ type: "tool_execution_end", toolName: "submit_agent_report" }, ...turnEvents(2_000)],
+			events: [{ type: "tool_execution_end", toolName: "submit_verdict" }, ...turnEvents(2_000)],
 		})
 
 		const result = await resumeAgent(session as unknown as AgentSession, "submit report", {
 			maxTurns: 1,
-			hardTurnLimit: true,
 			tokenBudget: 1_024,
-			shouldTerminateAfterTool: (toolName) => toolName === "submit_agent_report",
+			shouldTerminateAfterTool: (toolName) => toolName === "submit_verdict",
 		})
 
 		expect(abortSpy).toHaveBeenCalledOnce()
@@ -3680,13 +3513,13 @@ describe("resumeAgent — inactivity steering", () => {
 			abortSpy,
 			emitUsage: false,
 			promptAction: async (emit) => {
-				emit({ type: "tool_execution_end", toolName: "submit_agent_report" })
+				emit({ type: "tool_execution_end", toolName: "submit_verdict" })
 				await new Promise<void>((resolve) => queueMicrotask(() => resolve()))
 			},
 		})
 
 		const result = await resumeAgent(session as unknown as AgentSession, "submit report", {
-			shouldTerminateAfterTool: (toolName) => toolName === "submit_agent_report",
+			shouldTerminateAfterTool: (toolName) => toolName === "submit_verdict",
 		})
 
 		expect(abortSpy).toHaveBeenCalledOnce()
@@ -3822,7 +3655,6 @@ describe("buildInlineExtensionFactories", () => {
 			parentSessionId: "parent-session",
 			model: undefined,
 			toolNames: ["read", "bash"],
-			workerReport: undefined,
 			costPerPrEnabled: false,
 			mcpAppsEnabled: true,
 			inheritedWorkId: undefined,
@@ -3853,14 +3685,11 @@ describe("buildInlineExtensionFactories", () => {
 		const attributionFactory: InlineExtension = () => {}
 		const autoRoutingFactory: InlineExtension = () => {}
 		const clampFactory: InlineExtension = () => {}
-		const workerReportFactory: InlineExtension = () => {}
 		mockTelemetryExtension.mockReturnValueOnce(telemetryFactory)
 		mockCreateWorkAttributionExtension.mockReturnValueOnce(attributionFactory)
 		mockCreateAutoModelRoutingExtension.mockReturnValueOnce(autoRoutingFactory)
 		mockCreateSubagentBashClampExtension.mockReturnValueOnce(clampFactory)
-		mockCreateWorkerReportExtension.mockReturnValueOnce(workerReportFactory)
 		const segment: WorkSegment = { id: "parent-input", attribution: "unknown", reason: "model-uncertain" }
-		const workerReport = { submit: vi.fn(), isAccepted: vi.fn(() => false) }
 
 		const factories = buildInlineExtensionFactories(
 			makeDeps({
@@ -3869,7 +3698,6 @@ describe("buildInlineExtensionFactories", () => {
 				inheritedSegment: segment,
 				model: AUTO_MODEL,
 				toolNames: DEBUG_TOOL_NAMES,
-				workerReport,
 			}),
 		)
 
@@ -3877,6 +3705,7 @@ describe("buildInlineExtensionFactories", () => {
 			telemetryFactory,
 			attributionFactory,
 			requestTimingExtension,
+			usageBreakdownExtension,
 			autoRoutingFactory,
 			expect.any(Function), // auto-model prompt rebuild
 			mockCreateResponseRecoveryExtension.mock.results[0].value,
@@ -3884,7 +3713,6 @@ describe("buildInlineExtensionFactories", () => {
 			infrastructureBreakerExtension,
 			codexCorrelationExtension,
 			dapExtension,
-			workerReportFactory,
 			mockCreateKimchiMcpAdapterExtension.mock.results[0].value,
 			{ name: "kimchi-worker-permissions", factory: WORKER_PERMISSIONS_EXTENSION }, // last gate before perf
 			perfExtension, // always last
@@ -3899,7 +3727,6 @@ describe("buildInlineExtensionFactories", () => {
 			"General-Purpose",
 			expect.any(Function),
 		)
-		expect(mockCreateWorkerReportExtension).toHaveBeenCalledWith(workerReport)
 	})
 
 	it("registers work attribution exactly when the cost-per-PR resource is enabled", () => {
@@ -3907,11 +3734,11 @@ describe("buildInlineExtensionFactories", () => {
 		expect(mockCreateWorkAttributionExtension).toHaveBeenCalledTimes(1)
 		expect(mockCreateWorkAttributionExtension).toHaveBeenCalledWith(null, undefined)
 		const attributionFactory = mockCreateWorkAttributionExtension.mock.results[0].value
-		expect(enabled).toHaveLength(10)
+		expect(enabled).toHaveLength(11)
 		expect(enabled).toContain(attributionFactory)
 
 		const disabled = buildInlineExtensionFactories(makeDeps({ costPerPrEnabled: false }))
-		expect(disabled).toHaveLength(9)
+		expect(disabled).toHaveLength(10)
 		expect(disabled).not.toContain(attributionFactory)
 	})
 
@@ -3938,13 +3765,13 @@ describe("buildInlineExtensionFactories", () => {
 		const routed = buildInlineExtensionFactories(makeDeps({ model: AUTO_MODEL }))
 		expect(mockCreateAutoModelRoutingExtension).toHaveBeenCalledWith()
 		expect(routed).toContain(autoRoutingFactory)
-		expect(routed).toHaveLength(11)
+		expect(routed).toHaveLength(12)
 
 		mockCreateAutoModelRoutingExtension.mockClear()
 		const concrete = buildInlineExtensionFactories(makeDeps({ model: CONCRETE_MODEL }))
 		expect(mockCreateAutoModelRoutingExtension).not.toHaveBeenCalled()
 		expect(concrete).not.toContain(autoRoutingFactory)
-		expect(concrete).toHaveLength(9)
+		expect(concrete).toHaveLength(10)
 	})
 
 	it("registers the dap extension exactly when shouldRegisterDapForTools admits the tool names", () => {
@@ -3964,19 +3791,6 @@ describe("buildInlineExtensionFactories", () => {
 			name: "kimchi-worker-permissions",
 			factory: WORKER_PERMISSIONS_EXTENSION,
 		})
-	})
-
-	it("registers the worker-report extension only when a capability is provided", () => {
-		const workerReportFactory: InlineExtension = () => {}
-		mockCreateWorkerReportExtension.mockReturnValueOnce(workerReportFactory)
-		const workerReport = { submit: vi.fn(), isAccepted: vi.fn(() => false) }
-
-		expect(buildInlineExtensionFactories(makeDeps({ workerReport }))).toContain(workerReportFactory)
-		expect(mockCreateWorkerReportExtension).toHaveBeenCalledWith(workerReport)
-
-		mockCreateWorkerReportExtension.mockClear()
-		expect(buildInlineExtensionFactories(makeDeps())).not.toContain(workerReportFactory)
-		expect(mockCreateWorkerReportExtension).not.toHaveBeenCalled()
 	})
 
 	it("appends the MCP adapter factory only when the persona asks for MCP", () => {
@@ -4005,7 +3819,7 @@ describe("buildInlineExtensionFactories", () => {
 		const factories = buildInlineExtensionFactories(makeDeps({ mcpAppsEnabled: false }))
 
 		expect(mockCreateKimchiMcpAdapterExtension).not.toHaveBeenCalled()
-		expect(factories).toHaveLength(8)
+		expect(factories).toHaveLength(9)
 	})
 
 	it("omits the MCP adapter factory for allowlists that exclude MCP", () => {
@@ -4013,14 +3827,13 @@ describe("buildInlineExtensionFactories", () => {
 		// servers) only to filter its tool out afterwards.
 		const unrelated = buildInlineExtensionFactories(makeDeps({ effectiveExtensions: ["unrelated"] }))
 		expect(mockCreateKimchiMcpAdapterExtension).not.toHaveBeenCalled()
-		expect(unrelated).toHaveLength(8) // core factories + lazy worker permission gate + perf
+		expect(unrelated).toHaveLength(9) // core factories + lazy worker permission gate + perf
 
-		// The worker-report edge: workerReport + extensions:false resolves to
-		// [], which no longer registers the adapter either.
+		// An explicitly empty extension allowlist also stays MCP-free.
 		mockCreateKimchiMcpAdapterExtension.mockClear()
 		const emptyArray = buildInlineExtensionFactories(makeDeps({ effectiveExtensions: [] }))
 		expect(mockCreateKimchiMcpAdapterExtension).not.toHaveBeenCalled()
-		expect(emptyArray).toHaveLength(8)
+		expect(emptyArray).toHaveLength(9)
 	})
 
 	it("loads memory for extendable workers with the parent's override key", async () => {
@@ -4031,7 +3844,7 @@ describe("buildInlineExtensionFactories", () => {
 
 		const factories = buildInlineExtensionFactories(makeDeps({ memoryOverrideSessionManager }))
 
-		expect(factories).toHaveLength(10) // Core/MCP factories plus memory.
+		expect(factories).toHaveLength(11) // Core/MCP factories plus memory.
 		const childApi = createExtensionApi()
 		for (const factory of factories) await runInlineExtension(factory, childApi.api)
 
@@ -4055,7 +3868,7 @@ describe("buildInlineExtensionFactories", () => {
 		const factories = buildInlineExtensionFactories(makeDeps({ effectiveExtensions: false }))
 
 		expect(mockCreateKimchiMcpAdapterExtension).not.toHaveBeenCalled()
-		expect(factories).toHaveLength(8) // core factories + lazy worker permission gate + perf
+		expect(factories).toHaveLength(9) // core factories + lazy worker permission gate + perf
 	})
 
 	it("passes the effective cwd to the MCP adapter factory", () => {

@@ -59,23 +59,21 @@ const BUDGET = {
 	 *  design, trim before growing further. */
 	systemPromptInteractive: 3400,
 	/** buildSystemPrompt, headless variant (hasUserLoop: false — --print, json,
-	 *  piped IO; what TB2.1 exercises). Raised from 1120 for the #1474
-	 *  product-identity intro; measured 1132
-	 *  (includes the ## Language section). */
-	systemPromptHeadless: 1140,
+	 *  piped IO; what TB2.1 exercises). Frozen-environment labels add 56
+	 *  characters (14 estimated tokens) to the two date/repository fields;
+	 *  measured 1153 including the ## Language section. */
+	systemPromptHeadless: 1160,
 	/** Sum of name + description chars across resources/skills frontmatter,
 	 * including create-skill (gh/glab guidance lives in behaviour bodies, not
 	 * bundled skills). Rendered as a Codex-style markdown catalog (name +
 	 * description capped at 200 chars + path; no XML); this metric sums the
-	 * authored lengths, capped only at render time. After the bundled pptx
-	 * and pdf skills landed (descriptions trimmed) on top of the #1474
-	 * product-identity intro, and the bundled docx skill raised the catalog
-	 * to ~233, budgeted at 240. */
-	skillsCatalog: 300,
-	/** Total canonical system-prompt + skills surface (measured 3648: the
+	 * authored lengths, capped only at render time. The bundled factories skill
+	 * (~31 est) brought the catalog from 300 to 331; budgeted at 340. */
+	skillsCatalog: 340,
+	/** Total canonical system-prompt + skills surface (measured 3699: the
 	 *  interactive prompt above plus the bundled skills catalog — includes
 	 *  the ## Language section and ## Working Practices). */
-	total: 3700,
+	total: 3720,
 	/** Total canonical tool surface (17 tools after the DAP entry/session and
 	 *  Agent-continuation deferrals, the Skill resource gate, the mcp
 	 *  zero-server registration gate, and the lsp no-server detection gate;
@@ -84,17 +82,19 @@ const BUDGET = {
 	 *  and is measured by the print slice below); ~1% headroom over
 	 *  measured 6225 after pi 1.3.0 grew the upstream builtin tool
 	 *  definitions again (master measured 5938 on 0.85).
+	 *  Measured 5108 across the 13-tool canonical set after the todos
+	 *  surface collapsed six verbs (+the two-tool intermediate) into one
+	 *  edit/full-list/confirm `todos` tool; ~4% headroom pinned below.
 	 *  Dev
 	 *  sessions in a repo WITH a detected language server will exceed this by
 	 *  the five gated lsp_* tools — that is by design, see LSP_TOOL_NAMES in
 	 *  lsp.ts. */
-	toolSurface: 6350,
-	/** Print-mode slice (17 tools — the canonical surface minus questionnaire,
-	 *  which the registration gates drop in headless --print
-	 *  runs; includes the redesigned bash_control schema, the confirm_todos
-	 *  check-in tool, and the document-support growth in the checks tool; ~2%
-	 *  headroom over measured 5582 after pi 1.3.0). */
-	printToolSurface: 5700,
+	toolSurface: 5300,
+	/** Print-mode slice (12 tools — the canonical surface minus questionnaire
+	 *  and set_phase, which the registration gates drop in headless --print
+	 *  runs; includes the redesigned bash_control schema and document-support
+	 *  growth in the checks tool; ~3% headroom over measured 4482). */
+	printToolSurface: 4600,
 	/** Per-tool cap: any single tool above this many est tokens must be deliberate. */
 	singleTool: 1400,
 }
@@ -148,7 +148,7 @@ function canonicalSurfaces() {
 		hasUserLoop: true,
 	})
 	// Headless means --print here, which skips the ## Working Practices payload.
-	setPrintGate(true, false)
+	setPrintGate(true)
 	let systemPromptHeadless: string
 	try {
 		systemPromptHeadless = buildSystemPrompt({
@@ -160,7 +160,7 @@ function canonicalSurfaces() {
 			hasUserLoop: false,
 		})
 	} finally {
-		setPrintGate(false, false)
+		setPrintGate(false)
 	}
 	const skillsRoot = join(repoRoot(), "resources", "skills")
 	const skills = readdirSync(skillsRoot, { withFileTypes: true })
@@ -264,12 +264,7 @@ describe("context budget", () => {
 				"grep",
 				"find",
 				"ls",
-				"create_todos",
-				"update_todos",
-				"mark_todo",
-				"add_todo",
-				"clear_todos",
-				"confirm_todos",
+				"todos",
 				"web_search",
 				"web_fetch",
 				"questionnaire",
@@ -313,10 +308,10 @@ describe("context budget", () => {
 		const { tools } = await withPrintGate({ print: true }, () => measureCanonicalToolSurface())
 
 		const names = new Set(tools.map((tool) => tool.name))
-		// The interactive surface is the canonical tool set above; in print mode
-		// the registration gate must remove questionnaire.
+		// The interactive surface is the canonical 13-tool set above; in print mode
+		// the registration gates remove questionnaire and set_phase.
 		expect(names.has("questionnaire"), "questionnaire must be gated out of --print sessions").toBe(false)
-		expect(tools.length).toBe(17)
+		expect(tools.length).toBe(12)
 
 		const total = tools.reduce((sum, tool) => sum + tool.tokensEstimated, 0)
 		expect(

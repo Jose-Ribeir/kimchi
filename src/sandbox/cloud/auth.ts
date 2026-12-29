@@ -1,7 +1,7 @@
 import { type BearerCredentials, gatewayAuthHeaders } from "../../auth/gateway-credentials.js"
 import { checkResponse, fetchWithTimeout, resolveEndpoint } from "./http.js"
 import { verifyApiKey } from "./keys.js"
-import type { AuthenticateOptions, WorkspaceCredentials } from "./types.js"
+import type { AuthenticateOptions, AuthenticateWorkspaceProbeOptions, WorkspaceCredentials } from "./types.js"
 import { RemoteAuthError, RemoteNetworkError } from "./types.js"
 import { normalizeWsUri } from "./uri.js"
 
@@ -15,17 +15,30 @@ async function authenticateVia(
 	workspaceId: string,
 	credentials: BearerCredentials,
 	options: AuthenticateOptions | undefined,
-	resolveWorkspace: (orgId: string, fetchImpl: typeof globalThis.fetch) => Promise<{ uri: string }>,
+	resolveWorkspace: (
+		orgId: string,
+		fetchImpl: typeof globalThis.fetch,
+		signal?: AbortSignal,
+	) => Promise<{ uri: string }>,
+	probeSignal?: AbortSignal,
 ): Promise<WorkspaceCredentials> {
 	const fetchImpl = options?.fetch ?? globalThis.fetch
 
 	try {
-		const orgId = (await verifyApiKey(credentials, { ...options, fetch: fetchImpl })).organizationId
-		const workspace = await resolveWorkspace(orgId, fetchImpl)
-		const { token, expireTime } = await exchangeWorkspaceToken(credentials, workspaceId, {
-			...options,
-			fetch: fetchImpl,
-		})
+		probeSignal?.throwIfAborted()
+		const orgId = (await verifyApiKey(credentials, { ...options, fetch: fetchImpl }, probeSignal)).organizationId
+		probeSignal?.throwIfAborted()
+		const workspace = await resolveWorkspace(orgId, fetchImpl, probeSignal)
+		probeSignal?.throwIfAborted()
+		const { token, expireTime } = await exchangeWorkspaceToken(
+			credentials,
+			workspaceId,
+			{
+				...options,
+				fetch: fetchImpl,
+			},
+			probeSignal,
+		)
 
 		const { wsUrl, host } = normalizeWsUri(workspace.uri)
 
@@ -68,6 +81,13 @@ export async function authenticateWorkspace(
 	})
 }
 
+// Both replies mean the workspace runs, which is what resume wants.
+// "not suspended": KAP checked the live pod. "already running": KAP's stored
+// status said suspended, so it called the control plane, which refused with
+// 409; KAP sends that as 400. Other rejections (for example sandbox creation
+// disabled) must surface.
+const RUNNING_REPLIES = ["not suspended", "already running"]
+
 /**
  * Resumes a suspended (hibernated) workspace: POST
  * /ai-optimizer/v1beta/organizations/{org}/workspaces/{id}:resume.
@@ -77,9 +97,10 @@ export async function authenticateWorkspace(
  * never touches replicas, so it CANNOT wake a hibernated workspace — only
  * this RPC can (it scales the pod back to 1).
  *
- * Success and "workspace is not suspended" (FailedPrecondition → HTTP 400
- * wrapping ErrWorkspaceNotSuspended) both mean the workspace is running and
- * resolve normally. Every other failure propagates as the typed cloud error.
+ * Success resolves. So does a 4xx reply that says the workspace already runs:
+ * "workspace is not suspended", or "workspace is already running" when KAP's
+ * stored status is stale. A 429 or 5xx is never accepted. Every other failure
+ * propagates as the typed cloud error.
  */
 async function resumeWorkspace(
 	orgId: string,
@@ -112,11 +133,9 @@ async function resumeWorkspace(
 	// message and the RemoteQuotaError classification for 429s.
 	const rest = resp.clone()
 
-	// "Not suspended" = workspace already running — desired end state. Other
-	// FailedPrecondition rejections carry different messages (e.g. sandbox
-	// creation disabled) and must surface.
+	// A 429 is a quota or rate limit, never "the workspace runs", even if its text uses the same words.
 	const body = await resp.text().catch(() => "")
-	if (resp.status >= 400 && resp.status < 500 && body.includes("not suspended")) {
+	if (resp.status >= 400 && resp.status < 500 && resp.status !== 429 && RUNNING_REPLIES.some((m) => body.includes(m))) {
 		return
 	}
 
@@ -134,10 +153,15 @@ async function resumeWorkspace(
 export async function authenticateWorkspaceProbe(
 	workspaceId: string,
 	credentials: BearerCredentials,
-	options?: AuthenticateOptions,
+	options?: AuthenticateWorkspaceProbeOptions,
 ): Promise<WorkspaceCredentials> {
-	return authenticateVia(workspaceId, credentials, options, (orgId, fetchImpl) =>
-		getWorkspace(orgId, workspaceId, credentials, { ...options, fetch: fetchImpl }),
+	return authenticateVia(
+		workspaceId,
+		credentials,
+		options,
+		(orgId, fetchImpl, signal) =>
+			getWorkspace(orgId, workspaceId, credentials, { ...options, fetch: fetchImpl }, signal),
+		options?.signal,
 	)
 }
 
@@ -146,6 +170,7 @@ export async function getWorkspace(
 	workspaceId: string,
 	credentials: BearerCredentials,
 	options?: AuthenticateOptions,
+	probeSignal?: AbortSignal,
 ): Promise<{ uri: string }> {
 	const endpoint = resolveEndpoint(options)
 	const fetchImpl = options?.fetch ?? globalThis.fetch
@@ -160,6 +185,8 @@ export async function getWorkspace(
 			},
 		},
 		fetchImpl,
+		30_000,
+		probeSignal,
 	)
 
 	await checkResponse(resp, url)
@@ -189,6 +216,8 @@ export async function createOrUpdateWorkspace(
 		// at the call site instead of as a cryptic server 400.
 		throw new Error("templateName and spec are mutually exclusive on workspace creation")
 	}
+	// An empty map must be sent too: it means "no credentials", while no map means "all".
+	const spec = options?.secretMappings ? { ...options.spec, secretMappings: options.secretMappings } : options?.spec
 	const endpoint = resolveEndpoint(options)
 	const fetchImpl = options?.fetch ?? globalThis.fetch
 
@@ -213,10 +242,10 @@ export async function createOrUpdateWorkspace(
 				// create API. Never set legacy top-level fields alongside it (the
 				// server rejects the conflict); omitted entirely when unset so
 				// re-auth PUTs stay byte-identical.
-				...(options?.spec ? { spec: options.spec } : {}),
+				...(spec ? { spec } : {}),
 				// Template reference (create-time-only): the server resolves the
 				// name to a snapshot of the template's values at creation. Taken
-				// instead of `spec` — the two are mutually exclusive on create.
+				// instead of `spec` — on create only `spec.secretMappings` may go with it.
 				...(options?.templateName ? { templateName: options.templateName } : {}),
 			}),
 		},
@@ -241,6 +270,7 @@ export async function exchangeWorkspaceToken(
 	credentials: BearerCredentials,
 	workspaceId: string,
 	options?: AuthenticateOptions,
+	probeSignal?: AbortSignal,
 ): Promise<{ token: string; expireTime: string }> {
 	const endpoint = resolveEndpoint(options)
 	const fetchImpl = options?.fetch ?? globalThis.fetch
@@ -257,6 +287,8 @@ export async function exchangeWorkspaceToken(
 			body: JSON.stringify({ workspaceId: workspaceId }),
 		},
 		fetchImpl,
+		30_000,
+		probeSignal,
 	)
 
 	await checkResponse(resp, url)

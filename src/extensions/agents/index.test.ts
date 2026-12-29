@@ -8,50 +8,18 @@ import { getForegroundJoinGate } from "./foreground-continuation.js"
 import {
 	AGENT_MODEL_PARAMETER_DESCRIPTION,
 	buildAgentToolGuidelines,
-	buildAutoResumeNote,
 	buildRunInBackgroundParameterDescription,
 	clearSubagentMessengersForTest,
+	getStatusInstruction,
 	hasBudgetRetryCandidateForTest,
 	listSubagents,
 	messageSubagent,
 	resumeFermentV2VerifierAgent,
 	setActiveManagerForTest,
-	shouldAutoResumeFermentWorker,
 	spawnFermentV2VerifierAgent,
-	spawnGraderAgent,
 	summaryForStatus,
 } from "./index.js"
-
-describe("shouldAutoResumeFermentWorker", () => {
-	const base = {
-		status: "aborted",
-		abortReason: "max_turns" as const,
-		session: {},
-		taskRef: { kind: "ferment_step" },
-		resumeAttempts: [],
-	}
-	it("fires for a ferment step worker killed by turns or duration on first attempt", () => {
-		expect(shouldAutoResumeFermentWorker({ ...base })).toBe(true)
-		expect(shouldAutoResumeFermentWorker({ ...base, abortReason: "max_duration" as const })).toBe(true)
-	})
-	it("does NOT fire on second exhaustion, non-ferment agents, or non-budget aborts", () => {
-		expect(shouldAutoResumeFermentWorker({ ...base, resumeAttempts: [{}] })).toBe(false)
-		expect(shouldAutoResumeFermentWorker({ ...base, taskRef: { kind: "other" } })).toBe(false)
-		expect(shouldAutoResumeFermentWorker({ ...base, taskRef: undefined })).toBe(false)
-		expect(shouldAutoResumeFermentWorker({ ...base, abortReason: "token_budget" as const })).toBe(false)
-		expect(shouldAutoResumeFermentWorker({ ...base, abortReason: "inactivity" as const })).toBe(false)
-		expect(shouldAutoResumeFermentWorker({ ...base, status: "completed" })).toBe(false)
-		expect(shouldAutoResumeFermentWorker({ ...base, session: null })).toBe(false)
-	})
-})
-
-describe("buildAutoResumeNote", () => {
-	it("labels the limit from the PRE-resume abort reason (review regression: resume clears abortReason)", () => {
-		expect(buildAutoResumeNote("max_turns")).toContain("hit the turn limit")
-		expect(buildAutoResumeNote("max_duration")).toContain("hit the duration limit")
-		expect(buildAutoResumeNote(undefined)).toBe("")
-	})
-})
+import { buildAgentRecoveryGuidance, classifyAgentOutcome } from "./manager/agent-manager.js"
 
 describe("summaryForStatus", () => {
 	it("labels token-budget aborts distinctly from max-turn aborts", () => {
@@ -179,7 +147,7 @@ vi.mock("./manager/agent-manager.js", () => {
 					detachRemoteRuns: vi.fn(),
 					countAbortableBackground: vi.fn(
 						// Mirror the real accounting well enough for notice tests:
-						// only background-flagged records count; transients don't.
+						// only background-flagged records count; foreground runs don't.
 						() => [...records.values()].filter((r) => (r as { isBackground?: boolean }).isBackground === true).length,
 					),
 					extractRunningLocal: vi.fn(() => {
@@ -207,9 +175,10 @@ vi.mock("./manager/agent-manager.js", () => {
 		buildAgentOutcome: vi.fn().mockReturnValue({
 			outcome: "completed",
 			reason: undefined,
-			remaining_steps: [],
 			recovery_guidance: undefined,
 		}),
+		classifyAgentOutcome: vi.fn(),
+		buildAgentRecoveryGuidance: vi.fn(),
 	}
 })
 
@@ -259,7 +228,13 @@ vi.mock("./personas/custom-agents.js", async (importOriginal) => {
 	return { ...actual, loadCustomAgents: loadCustomAgentsMock }
 })
 
-import type { CustomEntry, EntryRenderer, ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent"
+import type {
+	CustomEntry,
+	EntryRenderer,
+	ExtensionAPI,
+	ExtensionCommandContext,
+	ExtensionToolContext,
+} from "@earendil-works/pi-coding-agent"
 import type { Component } from "@earendil-works/pi-tui"
 import { listBackgroundWork, stopBackgroundWork } from "../../shared/background-work.js"
 import { createContext, createLiveContext, createToolContext } from "../__mocks__/context.js"
@@ -604,6 +579,12 @@ function getRegisteredAgentTool(pi: ReturnType<typeof makeMockPi>): {
 	}
 }
 
+/** Marks styled text, so tests can tell Kimchi's own codes from injected ones. */
+const markerTheme: Theme = {
+	fg: (_color, text) => `\x1b[35m${text}\x1b[39m`,
+	bold: (text) => text,
+}
+
 describe("Agent tool renderer", () => {
 	it("hides the bare Agent header until the streamed agent type is known", () => {
 		const pi = makeMockPi()
@@ -624,6 +605,102 @@ describe("Agent tool renderer", () => {
 		expect(tool.renderCall({ subagent_type: "unknown" }, theme, { argsComplete: true }).render(80)[0]?.trimEnd()).toBe(
 			"▸ unknown",
 		)
+	})
+
+	it("removes terminal controls from the header and keeps its own styling", () => {
+		const pi = makeMockPi()
+		agentsExtension(pi)
+		const tool = getRegisteredAgentTool(pi)
+		const attack = "\x1b]0;agent-title\x07\x1b]52;c;YWdlbnQ=\x1b\\\x1b[31m\x9b32m"
+		const header = (args: Record<string, unknown>) =>
+			tool.renderCall(args, markerTheme, { argsComplete: true }).render(80).join("\n").trimEnd()
+
+		expect(header({ subagent_type: "Explore", description: `find${attack} files` })).toBe(
+			"▸ \x1b[35mExplore\x1b[39m  \x1b[35mfind files\x1b[39m",
+		)
+		expect(header({ subagent_type: `un${attack}known` })).toBe("▸ \x1b[35munknown\x1b[39m")
+		// Nothing readable is left: no empty title and no empty description.
+		expect(header({ subagent_type: attack, description: attack })).toBe("▸ \x1b[35mAgent\x1b[39m")
+	})
+})
+
+describe("agent description in other renderers", () => {
+	const ATTACK = "\x1b]0;agent-title\x07\x1b]52;c;YWdlbnQ=\x1b\\\x1b[31m"
+
+	it("removes terminal controls from completion notices, also for grouped agents", () => {
+		const pi = makeMockPi()
+		agentsExtension(pi)
+		const renderer = vi
+			.mocked(pi.registerMessageRenderer)
+			.mock.calls.find(([type]) => type === "subagent-notification")?.[1] as unknown as (
+			message: unknown,
+			options: { expanded: boolean },
+			theme: Theme,
+		) => Component
+		const item = (description: string) => ({
+			id: "a",
+			description,
+			status: "completed",
+			toolUses: 0,
+			turnCount: 0,
+			totalTokens: 0,
+			durationMs: 0,
+			resultPreview: "done",
+		})
+		const details = { ...item(`find${ATTACK} files`), others: [item(`read${ATTACK} docs`)] }
+
+		const rendered = renderer({ details }, { expanded: false }, markerTheme).render(80).join("\n")
+
+		expect(rendered).toContain("find files \x1b[35mcompleted\x1b[39m")
+		expect(rendered).toContain("read docs \x1b[35mcompleted\x1b[39m")
+		expect(rendered).not.toContain("\x1b]")
+		expect(rendered).not.toContain("\x1b[31m")
+	})
+
+	it("removes terminal controls from the get_subagent_result header", () => {
+		const pi = makeMockPi()
+		agentsExtension(pi)
+		const tool = getRegisteredTool(pi, "get_subagent_result") as unknown as {
+			renderResult: (result: unknown, options: unknown, theme: Theme, context: unknown) => Component
+		}
+		const details = { description: `find${ATTACK} files`, status: "completed", toolUses: 0, tokens: "", bodyText: "" }
+
+		const rendered = tool
+			.renderResult({ content: [], details }, { expanded: false, isPartial: false }, markerTheme, undefined)
+			.render(80)
+			.join("\n")
+
+		expect(rendered).toContain("\x1b[35mfind files\x1b[39m")
+		expect(rendered).not.toContain("\x1b]")
+		expect(rendered).not.toContain("\x1b[31m")
+	})
+
+	it("removes terminal controls from the running agents menu and still opens the chosen agent", async () => {
+		const harness = createExtensionApi()
+		agentsExtension(harness.api)
+		const manager = latestManagerInstance()
+		manager._records.set("a", makeRunningRecord({ id: "a", description: "read docs", status: "completed" }))
+		const queued = makeRunningRecord({ id: "b", description: `find${ATTACK} files`, status: "queued" })
+		manager._records.set("b", queued)
+		let menu: string[] = []
+		const select = vi
+			.fn()
+			.mockImplementationOnce(async (_title: string, options: string[]) => options[0])
+			.mockImplementationOnce(async (_title: string, options: string[]) => {
+				menu = options
+				return options[1]
+			})
+			.mockResolvedValue(undefined)
+		const notify = vi.fn()
+		const ctx = createContext({ ui: { select, notify } }) as ExtensionCommandContext
+
+		await harness.getRegisteredCommand("agents").handler("", ctx)
+
+		expect(menu[1]).toContain("(find files)")
+		expect(menu.join("")).not.toContain("\x1b")
+		// Only the second agent is queued, so this message proves the choice opened the right one.
+		expect(notify).toHaveBeenCalledWith("Agent is queued - no session available.", "info")
+		expect(queued.description).toBe(`find${ATTACK} files`)
 	})
 })
 
@@ -745,44 +822,15 @@ describe("Agent tool fail-closed type validation (issue #1678)", () => {
 		expect(tool.description).toContain("General-Purpose")
 	})
 })
-describe("spawnGraderAgent", () => {
-	const JUDGE_MODEL = { provider: "kimchi-dev", id: "judge-model", name: "judge-model" }
-	const PARENT_MODEL = { provider: "kimchi-dev", id: "parent-model", name: "Parent" }
-	afterEach(() => {
-		setActiveManagerForTest(undefined)
-	})
-
-	it("runs the Grader on the session model (no model option)", async () => {
-		const registry = {
-			find: (provider: string, modelId: string) =>
-				[JUDGE_MODEL, PARENT_MODEL].find((m) => m.provider === provider && m.id === modelId),
-			getAvailable: () => [JUDGE_MODEL, PARENT_MODEL],
-		}
-		const ctx = createContext({ model: { id: "parent-model" }, modelRegistry: registry })
-		const spawnAndWait = vi.fn(
-			async (
-				_pi: unknown,
-				_ctx: unknown,
-				_type: string,
-				_prompt: string,
-				_options: { model?: unknown },
-			): Promise<{ result: string; status: string }> => ({ result: "", status: "completed" }),
-		)
-		setActiveManagerForTest({ spawnAndWait } as unknown as MockedAgentManager)
-
-		const pi = makeMockPi()
-		await spawnGraderAgent(pi, ctx, "grade this ferment")
-
-		expect(spawnAndWait).toHaveBeenCalledTimes(1)
-		const options = spawnAndWait.mock.calls[0]?.[4] as { model?: unknown }
-		expect(options.model).toBeUndefined()
-	})
-})
 
 describe("spawnFermentV2VerifierAgent", () => {
 	const verifierModel = { provider: "kimchi-dev", id: "glm-5.3", name: "glm" } as Parameters<
 		typeof spawnFermentV2VerifierAgent
 	>[3]["model"]
+
+	beforeEach(() => {
+		setActiveManagerForTest(undefined)
+	})
 
 	afterEach(() => {
 		setActiveManagerForTest(undefined)
@@ -1090,26 +1138,6 @@ describe("user abort suppresses the remote completion dropdown", () => {
 		expect(vi.mocked(handleRemoteCompletion)).not.toHaveBeenCalled()
 	})
 
-	it("leaves a breadcrumb instead of resuming when the user aborted a ferment cloud run", () => {
-		vi.setSystemTime(10_000)
-		const pi = makeMockPi()
-		agentsExtension(pi)
-		const manager = currentManager()
-
-		// Agent started at t=5000; the user aborts the turn at t=10000 (mid-run).
-		const notify = vi.fn()
-		const record = {
-			...makeCloudRecord(5_000),
-			fermentId: "ferment-1",
-			spawnCtx: { hasUI: true, sessionManager: { getSessionId: () => "spawn-session" }, ui: { notify } },
-		}
-		fireTurnEnd(pi, "aborted")
-		manager.onComplete(record)
-
-		expect(vi.mocked(handleRemoteCompletion)).not.toHaveBeenCalled()
-		expect(notify).toHaveBeenCalledWith(expect.stringContaining("/ferment resume"), "info")
-	})
-
 	it("still shows the dropdown when no abort happened", () => {
 		const pi = makeMockPi()
 		agentsExtension(pi)
@@ -1262,7 +1290,7 @@ describe("remote run session resume (persisted across kimchi restarts)", () => {
 		return { type: "custom", customType: "remote_run:state", data, id: "e1", parentId: null, timestamp: "" }
 	}
 
-	it("reports a bare outcome line on explicit continuation with no resumable runs", async () => {
+	it("stays silent on explicit continuation with no resumable runs", async () => {
 		const notify = vi.fn()
 		const pi = makeMockPi()
 		agentsExtension(pi)
@@ -1270,7 +1298,7 @@ describe("remote run session resume (persisted across kimchi restarts)", () => {
 		const ctx = createContext({ cwd: "/work/myrepo", ui: { notify } })
 		await fireSessionStart(pi, ctx, { type: "session_start", reason: "resume" })
 
-		expect(notify).toHaveBeenCalledWith("Continued session — no in-progress remote runs to resume")
+		expect(notify).not.toHaveBeenCalled()
 		expect(currentManager().resumeRemoteRecord).not.toHaveBeenCalled()
 	})
 
@@ -2647,7 +2675,7 @@ describe("Agent foreground path under mid-run session invalidation", () => {
 		expect(piMock.getAppendedEntries("remote_run:state")).toEqual([])
 	})
 
-	it("a user-aborted remote ferment completion does not throw out of onComplete when the session was replaced", async () => {
+	it("a user-aborted remote completion does not throw out of onComplete when the session was replaced", async () => {
 		const piMock = createExtensionApi()
 		agentsExtension(piMock.api)
 		const manager = latestManagerInstance()
@@ -2665,7 +2693,6 @@ describe("Agent foreground path under mid-run session invalidation", () => {
 			remoteSession: { sessionName: "sandbox-1" },
 			isBackground: true,
 			triggersRemoteCompletion: true,
-			fermentId: "ferment-1",
 			startedAt: Date.now() - 5000,
 			spawnCtx: live.ctx,
 		})
@@ -2682,9 +2709,8 @@ describe("Agent foreground path under mid-run session invalidation", () => {
 		live.invalidate()
 		piMock.invalidate()
 
-		// The userAbortedRun + fermentId branch reads completionCtx.hasUI — a
-		// stale read here would escape onComplete, and the manager's
-		// then-chain would mark this SUCCESSFUL run as failed and skip its
+		// Completion processing reads the original context on this user-aborted
+		// turn. A stale read would mark the successful run as failed and skip
 		// queue draining.
 		expect(() => manager.onComplete(record)).not.toThrow()
 	})
@@ -2703,6 +2729,22 @@ describe("Agent foreground path under mid-run session invalidation", () => {
 
 		const record = makeRunningRecord({ status: "completed", result: "done", completedAt: Date.now() })
 		expect(() => manager.onComplete(record)).toThrowError("transcript disk full")
+	})
+})
+
+describe("completion recovery guidance", () => {
+	it("uses the canonical budget category for max-turns aborts", () => {
+		const record = { status: "aborted", abortReason: "max_turns" } as const
+		vi.mocked(classifyAgentOutcome).mockReturnValueOnce("budget_exhausted")
+		vi.mocked(buildAgentRecoveryGuidance).mockReturnValueOnce("Inspect summary; use bounded continuation.")
+
+		expect(getStatusInstruction(record)).toBe("\nInspect summary; use bounded continuation.")
+		expect(classifyAgentOutcome).toHaveBeenCalledWith(record)
+		expect(buildAgentRecoveryGuidance).toHaveBeenCalledWith("budget_exhausted", "max_turns")
+	})
+
+	it("preserves no-guidance behavior for an aborted attempt with no recorded reason", () => {
+		expect(getStatusInstruction({ status: "aborted", abortReason: undefined })).toBe("")
 	})
 })
 
@@ -2836,6 +2878,7 @@ describe("local agents survive session replacement (fork/new)", () => {
 			sessionManager: { getSessionFile: () => "/tmp/new-session.json" },
 			ui: { notify: notify2 },
 		})
+		const warning = vi.spyOn(console, "warn").mockImplementation(() => {})
 		agentsExtension(pi2.api)
 		const manager2 = latestManagerInstance()
 		await pi2.emit(
@@ -2845,7 +2888,8 @@ describe("local agents survive session replacement (fork/new)", () => {
 		)
 
 		expect(peekHandoff("/tmp/old-session.json")).toBeUndefined()
-		expect(notify2).toHaveBeenCalledWith("1 background agent continue running from the previous session", "info")
+		expect(notify2).not.toHaveBeenCalledWith("1 background agent continue running from the previous session", "info")
+		expect(warning).toHaveBeenCalledWith("kimchi: 1 background agent continue running from the previous session")
 		expect(manager2.adoptRecords).toHaveBeenCalledWith(
 			[expect.objectContaining({ id })],
 			[],
@@ -3011,9 +3055,9 @@ describe("local agents survive session replacement (fork/new)", () => {
 			description: "work",
 			isBackground: true,
 		})
-		// A transient visual record: abortAll counts it, but it must not
-		// inflate the resume notice.
-		manager._records.set("transient-1", { id: "transient-1", status: "running" })
+		// A foreground run: abortAll stops it, but it must not inflate the
+		// background-agent count in the resume notice.
+		manager._records.set("foreground-1", { id: "foreground-1", status: "running", isBackground: false })
 		// currentUi is wired by tool_execution_start — fire one so the
 		// resume notice has a surface to land on.
 		await pi.emit("tool_execution_start", { toolCallId: "t1", toolName: "read" }, live.ctx)

@@ -22,6 +22,11 @@ vi.mock("./strip-images.js", () => ({
 	notifyStripSessionImagesResult: vi.fn(),
 }))
 
+const refreshModelConfigForLookup = vi.fn(async (_path: string, _registry: unknown) => true)
+vi.mock("../models.js", () => ({
+	refreshModelConfigForLookup: (...args: [string, unknown]) => refreshModelConfigForLookup(...args),
+}))
+
 type RegisteredTool = {
 	name: string
 	label?: string
@@ -272,10 +277,34 @@ describe("modelSwitchExtension", () => {
 			expect(h.setModel).not.toHaveBeenCalled()
 			expect(result.details).toBeNull()
 		})
+
+		it("should refresh the model config once and retry when the registry misses a newly entitled model", async () => {
+			// A session that outlived a provider-list change: the first lookup
+			// misses, the refresh reloads the config, the retry finds the model.
+			refreshModelConfigForLookup.mockClear()
+			const h = createHarness()
+			h.getAvailable.mockImplementationOnce(() => [])
+			const result = await h.exec("kimchi-dev/kimi-k2.6")
+
+			expect(refreshModelConfigForLookup).toHaveBeenCalledTimes(1)
+			expect(h.setModel).toHaveBeenCalledTimes(1)
+			expect(textOf(result)).toBe("Switched to model kimchi-dev/kimi-k2.6 (Kimi K2.6)")
+		})
+
+		it("should keep the not-found error when the refresh cannot run", async () => {
+			refreshModelConfigForLookup.mockClear()
+			refreshModelConfigForLookup.mockResolvedValueOnce(false)
+			const h = createHarness()
+			h.getAvailable.mockImplementationOnce(() => [])
+			const result = await h.exec("kimchi-dev/kimi-k2.6")
+
+			expect(textOf(result)).toContain("Model not found: kimchi-dev/kimi-k2.6")
+			expect(h.setModel).not.toHaveBeenCalled()
+		})
 	})
 
 	describe("successful switch", () => {
-		it("calls pi.setModel with the resolved descriptor and reports success", async () => {
+		it("calls pi.setModel with the resolved descriptor without changing the default", async () => {
 			const h = createHarness()
 			const result = await h.exec("kimchi-dev/kimi-k2.6")
 
@@ -288,7 +317,7 @@ describe("modelSwitchExtension", () => {
 					input: ["text", "image"],
 					contextWindow: 200_000,
 				},
-				{ persist: true },
+				{ persist: false },
 			)
 			expect(textOf(result)).toBe("Switched to model kimchi-dev/kimi-k2.6 (Kimi K2.6)")
 			expect(result.details).toBeNull()
@@ -306,7 +335,7 @@ describe("modelSwitchExtension", () => {
 					input: ["text", "image"],
 					contextWindow: 200_000,
 				},
-				{ persist: true },
+				{ persist: false },
 			)
 			expect(textOf(result)).toBe("Switched to model anthropic/claude-sonnet-4-20250514 (Claude Sonnet 4)")
 		})
@@ -323,7 +352,7 @@ describe("modelSwitchExtension", () => {
 					input: ["text", "image"],
 					contextWindow: 1_050_000,
 				},
-				{ persist: true },
+				{ persist: false },
 			)
 			expect(textOf(result)).toBe("Switched to model kimchi-dev/openai/gpt-5.6-sol (GPT 5.6 Sol)")
 		})
@@ -651,7 +680,7 @@ describe("modelSwitchExtension", () => {
 			)
 			// Guard is active → revert was called
 			expect(setModel).toHaveBeenCalledWith(expect.objectContaining({ id: "kimi-k2.6" }))
-			expect(notify).toHaveBeenCalledWith("Model switch cancelled.", "info")
+			expect(notify).not.toHaveBeenCalled()
 		})
 
 		it("after reset, model_select guard is skipped when suppressModelSelectGuard is set via set_model", async () => {
@@ -1552,6 +1581,14 @@ describe("modelSwitchExtension", () => {
 			}
 		})
 
+		it("stays silent when the image-stripping offer is dismissed", async () => {
+			const { setModel, notify } = await runRestoredVisionSwitch()
+
+			expect(setModel).toHaveBeenCalledOnce()
+			expect(stripSessionImages).not.toHaveBeenCalled()
+			expect(notify).not.toHaveBeenCalled()
+		})
+
 		it("offers to strip restored images before completing a text-only switch", async () => {
 			const { setModel } = await runRestoredVisionSwitch("Strip images and switch")
 
@@ -1584,15 +1621,19 @@ describe("modelSwitchExtension", () => {
 			expect(stripSessionImages).not.toHaveBeenCalled()
 			expect(setModel).toHaveBeenCalledOnce()
 			expect(setModel).toHaveBeenCalledWith(expect.objectContaining({ id: "kimi-k2.6" }))
-			expect(notify).toHaveBeenCalledWith(expect.stringContaining("previous model remains active"), "info")
+			expect(notify).not.toHaveBeenCalled()
 		})
 
 		it("does not retry the target when image stripping has a blocking failure", async () => {
 			vi.mocked(stripSessionImages).mockResolvedValue({ status: "no-vision-model" })
 
-			const { setModel } = await runRestoredVisionSwitch("Strip images and switch")
+			const { setModel, notify } = await runRestoredVisionSwitch("Strip images and switch")
 
 			expect(notifyStripSessionImagesResult).toHaveBeenCalledOnce()
+			expect(notify).toHaveBeenCalledExactlyOnceWith(
+				"Model switch cancelled; the previous model remains active.",
+				"info",
+			)
 			expect(setModel).toHaveBeenCalledOnce()
 			expect(setModel).toHaveBeenCalledWith(expect.objectContaining({ id: "kimi-k2.6" }))
 		})
@@ -1620,7 +1661,7 @@ describe("modelSwitchExtension", () => {
 			expect(select).toHaveBeenCalledTimes(2)
 			expect(stripSessionImages).not.toHaveBeenCalled()
 			expect(setModel).toHaveBeenCalledOnce()
-			expect(notify).toHaveBeenCalledWith(expect.stringContaining("previous model remains active"), "info")
+			expect(notify).not.toHaveBeenCalled()
 		})
 
 		it("does not strip or switch when compaction remains too large", async () => {

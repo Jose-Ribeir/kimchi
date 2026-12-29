@@ -20,7 +20,7 @@
  */
 import { getInputRevision, isScopeReconciledForRevision } from "./reconciliation.js"
 import { getTodoScopeKey } from "./scope.js"
-import { GLOBAL_TODO_SCOPE, getTodosForScope, resolveTodoScope } from "./store.js"
+import { GLOBAL_TODO_SCOPE, getTodosForScope } from "./store.js"
 import { TODO_STATUS, type TodoScope } from "./types.js"
 
 /** Work-call count at which a neglected list escalates to the gate. */
@@ -58,7 +58,7 @@ export interface CheckinPending {
 export type CheckinGateChange =
 	| { kind: "pending" }
 	| { kind: "reconciled"; scope: TodoScope; method: "write" | "confirm"; closed: boolean }
-	| { kind: "confirm_mismatch"; scope: TodoScope; method: "mismatch" | "stale_revision" }
+	| { kind: "confirm_mismatch"; scope: TodoScope; method: "stale_revision" }
 	| { kind: "enforcement"; active: boolean }
 
 interface PendingEntry {
@@ -111,6 +111,10 @@ interface SessionGateState {
 const gateStates = new Map<string, SessionGateState>()
 const gateListeners = new Set<(sessionId: string, change: CheckinGateChange) => void>()
 
+/** Admitted codemode parents and any closing reminders they have emitted.
+ * Undefined values track the wrapper without claiming a reminder. */
+const pendingCodemodeReminders = new Map<string, Map<string, string | undefined>>()
+
 /** Reset the one-deferral budget whenever the pending set is empty. */
 function resetDeferralIfIdle(state: SessionGateState): void {
 	if (state.pendingByScope.size === 0) state.deferralUsed = false
@@ -145,24 +149,12 @@ function notify(sessionId: string, change: CheckinGateChange): void {
 	}
 }
 
-/** Relevant lists for the check-in gate: the deduplicated global +
- *  active-step set, restricted to lists with unfinished items (pending,
- *  in_progress, or blocked). Empty and fully completed lists, phase lists,
- *  and inactive historical step lists are excluded. */
+/** The global list when it has unfinished items (pending, in_progress, or
+ *  blocked). Empty and fully completed lists create no check-in gate. */
 export function getRelevantCheckinScopes(sessionId: string): TodoScope[] {
-	const scopes = new Map<string, TodoScope>()
-	scopes.set(getTodoScopeKey(GLOBAL_TODO_SCOPE), GLOBAL_TODO_SCOPE)
-	const active = resolveTodoScope(sessionId)
-	if (active.kind !== "global") {
-		scopes.set(getTodoScopeKey(active), active)
-	}
-	const result: TodoScope[] = []
-	for (const scope of scopes.values()) {
-		if (getTodosForScope(scope, sessionId).some((todo) => todo.status !== TODO_STATUS.COMPLETED)) {
-			result.push(scope)
-		}
-	}
-	return result
+	return getTodosForScope(GLOBAL_TODO_SCOPE, sessionId).some((todo) => todo.status !== TODO_STATUS.COMPLETED)
+		? [GLOBAL_TODO_SCOPE]
+		: []
 }
 
 /** Mark scopes as requiring reconciliation against `inputRevision`.
@@ -261,13 +253,10 @@ export function reconcileCheckinScope(
 	return closed
 }
 
-/** Report a failed confirmation attempt (wrong expected set, or a stale
- *  input revision). Checks stay pending. */
-export function reportConfirmMismatch(
-	scope: TodoScope,
-	sessionId: string,
-	method: "mismatch" | "stale_revision",
-): void {
+/** Report a failed confirmation attempt (a stale input revision — the
+ *  confirm payload is revision-only, so a content mismatch cannot exist).
+ *  Checks stay pending. */
+export function reportConfirmMismatch(scope: TodoScope, sessionId: string, method: "stale_revision"): void {
 	notify(sessionId, { kind: "confirm_mismatch", scope, method })
 }
 
@@ -436,6 +425,41 @@ export function claimGateBlockedWork(sessionId: string): string[] {
 	return blocked
 }
 
+export function trackCodemodeParentCall(sessionId: string, toolCallId: string): void {
+	let reminders = pendingCodemodeReminders.get(sessionId)
+	if (!reminders) {
+		reminders = new Map<string, string | undefined>()
+		pendingCodemodeReminders.set(sessionId, reminders)
+	}
+	reminders.set(toolCallId, undefined)
+}
+
+/** Reclaim all parent markers after every turn, including wrappers that
+ *  aborted before a result could carry their reminders. */
+export function clearCodemodeParentCalls(sessionId: string): void {
+	pendingCodemodeReminders.delete(sessionId)
+}
+
+/** Preserve a nested closing reminder only when its parent is a real admitted
+ *  codemode call. Nested tools used by other parents cannot retain reminders. */
+export function recordCodemodeBlockedWorkReminder(sessionId: string, parentToolCallId: string, reminder: string): void {
+	if (reminder.length === 0) return
+	const reminders = pendingCodemodeReminders.get(sessionId)
+	if (!reminders?.has(parentToolCallId)) return
+	reminders.set(parentToolCallId, reminder)
+}
+
+/** Deliver a nested closing reminder with its outer result exactly once.
+ *  Consuming also prevents a replayed outer result from adding it twice. */
+export function consumeCodemodeBlockedWorkReminder(sessionId: string, toolCallId: string): string | undefined {
+	const reminders = pendingCodemodeReminders.get(sessionId)
+	if (!reminders?.has(toolCallId)) return undefined
+	const reminder = reminders.get(toolCallId)
+	reminders.delete(toolCallId)
+	if (reminders.size === 0) pendingCodemodeReminders.delete(sessionId)
+	return reminder
+}
+
 /** True when the gate blocked this tool call in any live session. Tool call
  *  ids are one-shot and unique, so cross-session lookup cannot collide (the
  *  render context carries no session id); entries are disposed with their
@@ -469,9 +493,11 @@ export function handleCheckinReplay(sessionId: string): void {
  *  affecting other sessions on the same host. */
 export function disposeCheckinGateSession(sessionId: string): void {
 	gateStates.delete(sessionId)
+	pendingCodemodeReminders.delete(sessionId)
 }
 
 /** Test-only: reset all gate state. */
 export function __resetCheckinGate(): void {
 	gateStates.clear()
+	pendingCodemodeReminders.clear()
 }

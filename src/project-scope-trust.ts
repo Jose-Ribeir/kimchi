@@ -1,10 +1,11 @@
 import { dirname, resolve } from "node:path"
+import type { ProjectTrustResolution } from "./project-trust.js"
 
 /**
  * Project-local entries (relative to a directory) whose presence makes a
  * folder trust-requiring for the Kimchi harness: config, permissions, hooks
  * (bash, kimchi-native, claude), skills, agents, memory, MCP servers, tags,
- * plans, ferments, and agent rules (`.agents/rules`).
+ * plans, historical-state trust markers, and agent rules (`.agents/rules`).
  *
  * This is the single source of truth for kimchi-side detection. The pi patch
  * (patches/@earendil-works__pi-coding-agent@1.3.0.patch) embeds the same
@@ -28,12 +29,19 @@ export const TRUST_REQUIRING_PROJECT_RESOURCES: readonly string[] = [
 	".kimchi/mcp.json",
 	".kimchi/tags.json",
 	".kimchi/plans",
+	// Untouched historical files still require trust; the runtime does not load them.
 	".kimchi/ferments",
 	".pi/agent/skills",
 	".claude/skills",
 	".claude/settings.json",
 	".claude/settings.local.json",
 	".agents/rules",
+	"package.json",
+	"tsconfig.json",
+	"node_modules/typescript",
+	".vscode/pnpify/typescript",
+	".yarn/sdks/typescript",
+	".pnpm/sdks/typescript",
 ]
 
 /**
@@ -46,7 +54,7 @@ export const TRUST_REQUIRING_PROJECT_RESOURCES: readonly string[] = [
  * so pi prompts (or fail-closes headlessly) before loading anything. This
  * gate is the enforcement side: every kimchi-side reader of project-local
  * resources — `loadConfig()`, permissions, bash hooks, skill roots, agents
- * settings/personas/memory, tags, ferment objective files — must consult
+ * settings/personas/memory, and tags — must consult
  * `isProjectScopeAllowed()` and skip project/local scope while it is closed.
  *
  * Fails closed: a cwd with no recorded decision is untrusted, so a cloned
@@ -70,10 +78,39 @@ export const TRUST_REQUIRING_PROJECT_RESOURCES: readonly string[] = [
  * - the ACP server's `createSessionSettings` after its headless resolution.
  */
 const projectScopeTrustByCwd = new Map<string, boolean>()
+const projectWorkspaceCodeAllowedByCwd = new Map<string, boolean>()
+/** Exact cwds whose workspace-code denial came from automatic no-resource trust. */
+const automaticWorkspaceCodeDenials = new Set<string>()
+const projectScopeTrustListeners = new Set<() => void>()
+let projectScopeTrustNotificationPending = false
+
+function scheduleProjectScopeTrustNotification(): void {
+	if (projectScopeTrustNotificationPending) return
+	projectScopeTrustNotificationPending = true
+	queueMicrotask(() => {
+		projectScopeTrustNotificationPending = false
+		for (const listener of [...projectScopeTrustListeners]) {
+			try {
+				listener()
+			} catch {
+				// A listener failure must not block trust updates for other listeners.
+			}
+		}
+	})
+}
+
+/** Subscribe to batched project-trust changes. Returns an idempotent unsubscribe function. */
+export function subscribeProjectScopeTrustChanged(listener: () => void): () => void {
+	projectScopeTrustListeners.add(listener)
+	return () => {
+		projectScopeTrustListeners.delete(listener)
+	}
+}
 
 /** Record the project-trust decision for a session cwd. */
 export function setProjectScopeTrusted(cwd: string, trusted: boolean): void {
 	projectScopeTrustByCwd.set(resolve(cwd), trusted)
+	scheduleProjectScopeTrustNotification()
 }
 
 /**
@@ -82,7 +119,49 @@ export function setProjectScopeTrusted(cwd: string, trusted: boolean): void {
  * become the nearest decision for cws pinned fail-closed at session start.
  */
 export function clearProjectScopeTrust(cwd: string): void {
-	projectScopeTrustByCwd.delete(resolve(cwd))
+	const resolvedCwd = resolve(cwd)
+	projectScopeTrustByCwd.delete(resolvedCwd)
+	projectWorkspaceCodeAllowedByCwd.delete(resolvedCwd)
+	automaticWorkspaceCodeDenials.delete(resolvedCwd)
+	scheduleProjectScopeTrustNotification()
+}
+
+/** Record an intentional workspace-code decision for a session cwd. */
+export function setProjectWorkspaceCodeAllowed(cwd: string, allowed: boolean): void {
+	const resolvedCwd = resolve(cwd)
+	projectWorkspaceCodeAllowedByCwd.set(resolvedCwd, allowed)
+	automaticWorkspaceCodeDenials.delete(resolvedCwd)
+}
+
+/**
+ * Pin both gates from a startup trust resolution. Only automatic no-resource
+ * trust allows project resources but denies workspace code, so that split is
+ * remembered: the generic session trust flag must not later turn it into
+ * permission to run TypeScript that appeared after startup.
+ */
+export function pinProjectTrustResolution(cwd: string, resolution: ProjectTrustResolution): void {
+	setProjectScopeTrusted(cwd, resolution.projectScopeAllowed)
+	setProjectWorkspaceCodeAllowed(cwd, resolution.workspaceCodeAllowed)
+	if (resolution.projectScopeAllowed && !resolution.workspaceCodeAllowed) {
+		automaticWorkspaceCodeDenials.add(resolve(cwd))
+	}
+}
+
+/** Whether the cwd's workspace-code denial came from automatic no-resource trust. */
+export function isWorkspaceCodeDenialAutomatic(cwd: string): boolean {
+	return automaticWorkspaceCodeDenials.has(resolve(cwd))
+}
+
+/** Return the nearest recorded decision, or `undefined` when none exists. */
+function findNearestDecision(decisions: ReadonlyMap<string, boolean>, cwd: string): boolean | undefined {
+	let current = resolve(cwd)
+	while (true) {
+		const decision = decisions.get(current)
+		if (decision !== undefined) return decision
+		const parent = dirname(current)
+		if (parent === current) return undefined
+		current = parent
+	}
 }
 
 /**
@@ -91,14 +170,7 @@ export function clearProjectScopeTrust(cwd: string): void {
  * been recorded yet.
  */
 export function getProjectScopeTrustDecision(cwd: string = process.cwd()): boolean | undefined {
-	let current = resolve(cwd)
-	while (true) {
-		const decision = projectScopeTrustByCwd.get(current)
-		if (decision !== undefined) return decision
-		const parent = dirname(current)
-		if (parent === current) return undefined
-		current = parent
-	}
+	return findNearestDecision(projectScopeTrustByCwd, cwd)
 }
 
 /**
@@ -110,7 +182,15 @@ export function isProjectScopeAllowed(cwd: string = process.cwd()): boolean {
 	return getProjectScopeTrustDecision(cwd) === true
 }
 
+/** Whether workspace-provided code under the explicit cwd may execute. */
+export function isProjectWorkspaceCodeAllowed(cwd: string): boolean {
+	if (!cwd) return false
+	return findNearestDecision(projectWorkspaceCodeAllowedByCwd, cwd) === true
+}
+
 /** Test hook: forget every recorded decision. */
 export function resetProjectScopeTrustForTests(): void {
 	projectScopeTrustByCwd.clear()
+	projectWorkspaceCodeAllowedByCwd.clear()
+	automaticWorkspaceCodeDenials.clear()
 }

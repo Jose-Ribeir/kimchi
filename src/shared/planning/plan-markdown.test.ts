@@ -3,7 +3,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as diagnostics from "@getkimchi/kimchi-bridge/reconcile"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { derivePlanTitle, fermentPlanFileName, savePlanMarkdown, slugifyPlanName } from "./plan-markdown.js"
+import { derivePlanTitle, savePlanMarkdown, slugifyPlanName } from "./plan-markdown.js"
 
 describe("slugifyPlanName", () => {
 	it("converts a title to kebab-case", () => {
@@ -39,14 +39,6 @@ describe("derivePlanTitle", () => {
 
 	it("returns untitled-plan when neither is present", () => {
 		expect(derivePlanTitle("Some prose without structure.")).toBe("untitled-plan")
-	})
-})
-
-describe("fermentPlanFileName", () => {
-	it("combines slug and first 8 chars of the ferment id", () => {
-		expect(fermentPlanFileName("Auth Refactor", "019e3a34-ac30-751e-931b-9ddb0c229da3")).toBe(
-			"ferment-auth-refactor-019e3a34-ac3",
-		)
 	})
 })
 
@@ -95,8 +87,10 @@ describe("savePlanMarkdown", () => {
 		expect(saved.snapshotPath).toBeUndefined()
 		expect(readFileSync(saved.path, "utf8")).toContain("# Plan")
 		expect(debug).toHaveBeenCalledWith("Could not retain plan version:", expect.any(Error))
-		// Terminal output would corrupt the TUI.
-		expect(terminal).not.toHaveBeenCalled()
+		expect(terminal).toHaveBeenCalledOnce()
+		const message = terminal.mock.calls[0]?.[0]
+		expect(message?.startsWith(`kimchi: plan saved to ${saved.path} but its retained copy failed: `)).toBe(true)
+		expect(message?.endsWith("; naming this plan later will not continue its work")).toBe(true)
 	})
 
 	it("creates .kimchi/plans and writes the file, returning the absolute path", () => {
@@ -154,11 +148,11 @@ describe("savePlanMarkdown", () => {
 		expect(filePath).not.toMatch(/plan-\d+\.md$/)
 	})
 
-	it("writes distinct files for distinct ferment plan names", () => {
-		savePlanMarkdown({ cwd: tmpDir, name: fermentPlanFileName("A", "11111111-aaaa-2222"), planText: "a\n" })
-		savePlanMarkdown({ cwd: tmpDir, name: fermentPlanFileName("A", "22222222-bbbb-3333"), planText: "b\n" })
+	it("writes distinct files for distinct plan names", () => {
+		savePlanMarkdown({ cwd: tmpDir, name: "Authentication", planText: "a\n" })
+		savePlanMarkdown({ cwd: tmpDir, name: "Billing", planText: "b\n" })
 		const files = readdirSync(join(tmpDir, ".kimchi", "plans")).sort()
-		expect(files).toEqual(["ferment-a-11111111-aaa.md", "ferment-a-22222222-bbb.md"])
+		expect(files).toEqual(["authentication.md", "billing.md"])
 	})
 
 	it("propagates filesystem errors instead of swallowing them", () => {

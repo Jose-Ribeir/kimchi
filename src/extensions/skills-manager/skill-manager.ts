@@ -177,7 +177,7 @@ function readonlyGuard(loc: SkillLocation): string | null {
 export class SkillManager {
 	private skillsDir: string
 	private bundledRoots: readonly string[]
-	private discoveredSkillsProvider?: () => readonly Skill[]
+	private discoveredSkillsProvider?: (name: string) => readonly Skill[]
 
 	/**
 	 * @param skillsDir The single writable root this manager owns. Mutations
@@ -198,7 +198,7 @@ export class SkillManager {
 	 * resolution tier in _findSkill so skill_view can load any advertised
 	 * skill, not just harness/bundled ones.
 	 */
-	setDiscoveredSkillsProvider(provider: () => readonly Skill[]): void {
+	setDiscoveredSkillsProvider(provider: (name: string) => readonly Skill[]): void {
 		this.discoveredSkillsProvider = provider
 	}
 
@@ -266,7 +266,7 @@ export class SkillManager {
 			}
 		}
 
-		const discovered = this.discoveredSkillsProvider?.() ?? []
+		const discovered = this.discoveredSkillsProvider?.(name) ?? []
 		// Mirror the prompt catalog's visibility rule: skills with
 		// disableModelInvocation are user-invocation-only (pi's /skill:name
 		// commands, per upstream's formatSkillsForPrompt contract), so
@@ -575,7 +575,14 @@ export class SkillManager {
 	async view(
 		name: string,
 		filePath?: string,
-	): Promise<SkillManageResult & { content?: string; linked_files?: Record<string, string[]>; skill_dir?: string }> {
+	): Promise<
+		SkillManageResult & {
+			content?: string
+			linked_files?: Record<string, string[]>
+			skill_dir?: string
+			skill_file?: string
+		}
+	> {
 		const loc = await this._findSkill(name)
 		if (!loc) {
 			return { success: false, error: `Skill '${name}' not found.` }
@@ -626,9 +633,11 @@ export class SkillManager {
 			message: `Loaded skill '${name}'.`,
 			content,
 			// Folder-based skills expose their resolved directory so agents can run
-			// bundled scripts (e.g. scripts/pdf.mjs) without deriving paths. Skipped
-			// for loose single-file skills: skillDir may be a shared skills root.
+			// bundled scripts (e.g. scripts/pdf.mjs) without deriving paths. Loose
+			// single-file skills expose only the exact entry file instead, without
+			// presenting the shared skills root as the skill's directory.
 			...(!loc.singleFile ? { skill_dir: loc.skillDir } : {}),
+			...(loc.singleFile ? { skill_file: join(loc.skillDir, loc.entryFile) } : {}),
 			...(Object.keys(linked_files).length > 0 ? { linked_files } : {}),
 		}
 	}

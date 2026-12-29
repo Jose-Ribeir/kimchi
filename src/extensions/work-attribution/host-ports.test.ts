@@ -9,6 +9,7 @@ import { loadConfig, readGitToken, resolveEndpoints } from "../../config.js"
 import { initOrgPolicy, resetOrgPolicyForTests } from "../../org-policy.js"
 import { resetProjectScopeTrustForTests, setProjectScopeTrusted } from "../../project-scope-trust.js"
 import { isResourceEnabled } from "../../resources/store.js"
+import { testTempDir } from "../../temp-dir.test-utils.js"
 import {
 	enforceTelemetryPolicyForTests,
 	resetTelemetryPolicyMock,
@@ -166,9 +167,13 @@ describe("kimchiHostPorts", () => {
 				orgId: "org-host-ports-test",
 				policy: { resources: { [COST_PER_PR_RESOURCE_ID]: "FORCE_OFF" } },
 			})
-			await initOrgPolicy("key", {
-				cachePath: join(mkdtempSync(join(tmpdir(), "org-policy-test-")), "org-policy.json"),
-			})
+			await initOrgPolicy(
+				{ source: "api-key", token: "key" },
+				{
+					endpoint: "https://policy.test",
+					cachePath: join(testTempDir("org-policy-test-"), "org-policy.json"),
+				},
+			)
 			// The org lock outranks every local choice in both the old call and the port.
 			expect(host.orgPolicy().resourceEnabled(COST_PER_PR_RESOURCE_ID)).toBe(false)
 			expect(isResourceEnabled(COST_PER_PR_RESOURCE_ID)).toBe(false)
